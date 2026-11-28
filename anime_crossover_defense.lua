@@ -6386,6 +6386,7 @@ __bundleModules["games/animecrossover/animecrossover"] = function()
 -- entry differs only in what it leaves out (sottoro's Performance box) and in what a teleport re-runs (the
 -- published file). checked live 2026-11-28
 
+local autoplayModule = __bundleRequire("games/animecrossover/autoplay/engine")
 local automationModule = __bundleRequire("games/animecrossover/run/automation")
 local joinerModule = __bundleRequire("games/animecrossover/lobby/joiner")
 local match = __bundleRequire("games/animecrossover/match")
@@ -6412,6 +6413,7 @@ local hub = sottoro.init({
 					"stage macros for every mode, challenge rift macros per map",
 					"auto summon with wanted units, a reserve and a cap, and going back to the lobby when one is on the banner (untested)",
 					"Discord webhook for stage results and summon hits (untested)",
+					"autoplay: places your hotbar around the enemy path by path percent, distance, coverage and priority, and upgrades by priority, path and cap (untested)",
 					"auto ability (the game's auto ultimate, or pressing ready ones) and auto upgrade (cheapest first, a path, a cap and a coin reserve, or the game's auto upgrade) (untested)",
 				},
 			},
@@ -6428,6 +6430,7 @@ local hub = sottoro.init({
 	tabs = {
 		{ name = "Join", icon = "log-in" },
 		{ name = "Macro", icon = "clapperboard" },
+		{ name = "Autoplay", icon = "bot" },
 		{ name = "Run", icon = "flag" },
 		{ name = "Summon", icon = "sparkles" },
 		{ name = "Webhook", icon = "send" },
@@ -6471,6 +6474,15 @@ local macros = panel.build({
 	folder = folder,
 })
 
+local autoplay = autoplayModule.build({
+	ui = ui,
+	jobs = hub.jobs,
+	notify = hub.notify,
+	match = currentMatch,
+	folder = folder,
+	macroPlaying = macros.playing,
+})
+
 local run = automationModule.build({
 	start = ui:groupbox("Run", "left", "Start", "play"),
 	waves = ui:groupbox("Run", "left", "Waves", "waves"),
@@ -6509,7 +6521,7 @@ summons = summonModule.build({
 ui:sessionPanel("Player", "left")
 
 hub.maid:add(function()
-	for _, object in { join, macros, run, unitControls, summons, alerts } :: { any } do
+	for _, object in { join, macros, autoplay, run, unitControls, summons, alerts } :: { any } do
 		pcall(object.destroy, object)
 	end
 	if currentMatch then
@@ -7196,6 +7208,153 @@ function world.hmrpHeight(unitId: string): number
 	local info = world.unitInfo()
 	local unit = info and info[unitId]
 	return tonumber(unit and unit.HMRPHeight) or 0
+end
+
+-- auto play: the path, the ground and the no-place boxes -------------------------------------------------------
+-- checked live 2026-11-28 on w01s02: workspace.Map.EnemyPaths.Path1.Points holds Parts named 0..24 in walking order
+-- (plus EndPoint beside them); Map.NoPlaceBoxes holds 81 small boxes; Ground units need a part tagged PlaceGround,
+-- Air units PlaceAir (Hybrid either, which an Air unit in a Cloud9 slot is). a unit's range in studs is
+-- UnitInfo.Range * the slot's RangeModifier (UnitGameplayActions:1317, the circle shown while placing)
+
+-- every enemy path in walking order, as lists of { x, y, z }
+function world.enemyPaths(): { { { number } } }
+	local out = {}
+	local map = workspace:FindFirstChild("Map")
+	local folder = map and map:FindFirstChild("EnemyPaths")
+	if not folder then
+		return out
+	end
+	for _, path in folder:GetChildren() do
+		local points = path:FindFirstChild("Points")
+		if points then
+			local numbered: { { index: number, pos: Vector3 } } = {}
+			for _, part in points:GetChildren() do
+				local index = tonumber(part.Name)
+				if index and part:IsA("BasePart") then
+					table.insert(numbered, { index = index, pos = part.Position })
+				end
+			end
+			table.sort(numbered, function(a, b)
+				return a.index < b.index
+			end)
+			local nodes = {}
+			for _, entry in numbered do
+				table.insert(nodes, { entry.pos.X, entry.pos.Y, entry.pos.Z })
+			end
+			local finish = path:FindFirstChild("EndPoint") or points:FindFirstChild("EndPoint")
+			if finish and finish:IsA("BasePart") then
+				table.insert(nodes, { finish.Position.X, finish.Position.Y, finish.Position.Z })
+			end
+			if #nodes >= 2 then
+				table.insert(out, nodes)
+			end
+		end
+	end
+	return out
+end
+
+-- "Ground", "Air" or "Hybrid" (UnitGameplayActions:950)
+function world.placeType(slot: Slot): string
+	local info = world.unitInfo()
+	local unit = info and info[slot.unitId]
+	local kind = if type(unit) == "table" and type(unit.Type) == "string" then unit.Type else "Ground"
+	if kind == "Air" then
+		local folder = world.localPlayer():FindFirstChild("UnitsSlotModifiers")
+		local node = folder and folder:FindFirstChild(slot.key)
+		if node and node:GetAttribute("Cloud9") then
+			return "Hybrid"
+		end
+	end
+	return kind
+end
+
+function world.unitRange(slot: Slot): number
+	local info = world.unitInfo()
+	local unit = info and info[slot.unitId]
+	local folder = world.localPlayer():FindFirstChild("UnitsSlotModifiers")
+	local modifier = tonumber(valueOf(folder and folder:FindFirstChild(slot.key), "RangeModifier")) or 1
+	return (tonumber(unit and unit.Range) or 0) * modifier
+end
+
+local collection = services.get("CollectionService")
+
+local function placeable(part: Instance, kind: string): boolean
+	if kind == "Air" then
+		return collection:HasTag(part, "PlaceAir")
+	elseif kind == "Hybrid" then
+		return collection:HasTag(part, "PlaceAir") or collection:HasTag(part, "PlaceGround")
+	end
+	return collection:HasTag(part, "PlaceGround")
+end
+
+-- the ground under (x, z) a unit of this kind may stand on, raycast straight down the way the game's placement
+-- raycasts from the camera, skipping what the game skips (debris, enemy paths, the character, the path terrain)
+function world.groundAt(x: number, z: number, kind: string): Vector3?
+	local map = workspace:FindFirstChild("Map")
+	local skip: { Instance } = {}
+	for _, item in
+		{
+			workspace:FindFirstChild("DebrisFolder"),
+			map and map:FindFirstChild("EnemyPaths"),
+			world.localPlayer().Character,
+			workspace:FindFirstChild("Units"),
+		}
+	do
+		if item then
+			table.insert(skip, item)
+		end
+	end
+	local client = map and map:FindFirstChild("ClientStuff")
+	local terrain = client and client:FindFirstChild("Terrain")
+	local road = terrain and terrain:FindFirstChild("Path")
+	if road then
+		table.insert(skip, road)
+	end
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.FilterDescendantsInstances = skip
+	local hit = workspace:Raycast(Vector3.new(x, 200, z), Vector3.new(0, -400, 0), params)
+	if hit and placeable(hit.Instance, kind) then
+		return hit.Position
+	end
+	return nil
+end
+
+-- true when pos is inside one of the map's no-place boxes (seen from above)
+function world.inNoPlaceBox(pos: Vector3): boolean
+	local map = workspace:FindFirstChild("Map")
+	local boxes = map and map:FindFirstChild("NoPlaceBoxes")
+	if not boxes then
+		return false
+	end
+	for _, box in boxes:GetChildren() do
+		if box:IsA("BasePart") then
+			local localPos = box.CFrame:PointToObjectSpace(pos)
+			local half = box.Size / 2
+			if math.abs(localPos.X) <= half.X and math.abs(localPos.Z) <= half.Z then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+-- every placed unit's spot, anyone's (units block each other)
+function world.takenSpots(): { { number } }
+	local out = {}
+	local folder = workspace:FindFirstChild("Units")
+	if not folder then
+		return out
+	end
+	for _, holder in folder:GetChildren() do
+		for _, model in holder:GetChildren() do
+			local origin = model:IsA("Model") and world.unitValue(model, "HMRPOrigin")
+			if typeof(origin) == "Vector3" then
+				table.insert(out, { origin.X, origin.Y, origin.Z })
+			end
+		end
+	end
+	return out
 end
 
 -- placed models live at workspace.Units.<folder>.<model>, each with Values.PlayerID, UnitID, SlotNumber,
@@ -12252,6 +12411,686 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 end
 
 return automation
+end
+
+__bundleModules["games/animecrossover/autoplay/engine"] = function()
+--!strict
+-- the Autoplay tab: places the units in your hotbar around the enemy path and upgrades them, with no macro. each
+-- hotbar slot has its own settings: how many, from which wave, where along the path (0% spawn .. 100% base), how
+-- far off the path, priority, which upgrade path and how far. adapted from the Anime Adventures autoplay engine
+--
+-- a spot is found by raycasting down onto ground the unit may stand on (PlaceGround / PlaceAir), outside the map's
+-- no-place boxes, off the road and clear of other units, then sent with the game's own place call. spots that worked
+-- are remembered per stage and slot and tried first next run. it stands down while a macro plays this run.
+-- written 2026-11-28 from the game's placement code; NOT soak tested yet
+
+local sottoro = __bundleRequire("sottoro")
+local match = __bundleRequire("games/animecrossover/match")
+local plan = __bundleRequire("games/animecrossover/autoplay/plan")
+local world = __bundleRequire("games/animecrossover/world")
+
+local services = sottoro.services
+
+local engine = {}
+
+type Deps = {
+	ui: any,
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	match: match.Match?,
+	folder: string,
+	macroPlaying: () -> boolean,
+}
+
+local SLOTS = { "1", "2", "3", "4", "5", "6", "7" }
+local UPGRADE_PATHS = { "Top, then bottom", "Bottom, then top", "Top", "Bottom" }
+local TICK = 0.4
+-- studs between samples of the path, how far the spot search reaches around the anchor and its ring step
+local SAMPLE_STEP = 1
+local SEARCH_REACH = 24
+local SEARCH_STEP = 1.5
+-- studs a spot keeps from other units, and from the road's centre line
+local SPACING = 2.2
+local ROAD_CLEARANCE = 2
+local COVERAGE_TRIES = 40
+-- a unit refused this many times rests for REST seconds so the units behind it get their turn
+local REFUSALS_BEFORE_REST = 6
+local REST = 30
+
+local function json(): any
+	return services.get("HttpService")
+end
+
+local function pathOrder(setting: string?): { number }
+	if setting == "Bottom, then top" then
+		return { 2, 1 }
+	elseif setting == "Top" then
+		return { 1 }
+	elseif setting == "Bottom" then
+		return { 2 }
+	end
+	return { 1, 2 }
+end
+
+function engine.build(deps: Deps): { destroy: () -> () }
+	local ui = deps.ui
+	local currentMatch = deps.match
+
+	local main = ui:groupbox("Autoplay", "left", "Autoplay", "bot")
+	local status = ui:groupbox("Autoplay", "left", "Status", "activity")
+
+	main:toggle("enabled", {
+		Text = "Autoplay",
+		Default = false,
+		Tooltip = "Places and upgrades your hotbar units on its own. Stands down while a macro plays",
+	})
+	main:toggle("upgrade", { Text = "Upgrade units", Default = true })
+	main:toggle("placeAllFirst", {
+		Text = "Place everything before upgrading",
+		Default = true,
+		Tooltip = "Coins go to placements until every slot has its units, then to upgrades",
+	})
+	main:toggle("coverage", {
+		Text = "Place where the most path is in range",
+		Default = true,
+		Tooltip = "Picks the spot whose range covers the most path (bends, loops). Along the path then only breaks "
+			.. "ties. Off: places at the slot's Along the path point",
+	})
+	main:toggle("learn", {
+		Text = "Reuse spots that worked",
+		Default = true,
+		Tooltip = "Per stage and slot. The next run places where this one succeeded",
+	})
+	main:button("Forget learned spots for this stage", function()
+		local stageId = world.bindingKey()
+		local store = sottoro.files.detect()
+		if store and stageId then
+			store.delete(deps.folder .. "/autoplay/" .. stageId .. ".json")
+			deps.notify("Autoplay", "Forgot the spots for " .. stageId)
+		end
+	end, nil, true)
+	local statusLabel = status:label(if currentMatch then "Off" else "Works inside a match", true)
+
+	local slotBoxes: { any } = {}
+	for index, slot in SLOTS do
+		local box = ui:groupbox("Autoplay", if index % 2 == 1 then "right" else "left", "Slot " .. slot, "box")
+		box:toggle("on", { Text = "Use slot " .. slot, Default = true })
+		box:slider("count", {
+			Text = "Place up to",
+			Default = 4,
+			Min = 0,
+			Max = 10,
+			Rounding = 0,
+			Tooltip = "The game's own cap for the unit (Placements) still applies",
+		})
+		box:slider("placeWave", { Text = "Place from wave", Default = 0, Min = 0, Max = 100, Rounding = 0 })
+		box:slider("pathPercent", {
+			Text = "Along the path",
+			Default = 40,
+			Min = 0,
+			Max = 100,
+			Rounding = 0,
+			Suffix = "%",
+			Tooltip = "0 is where enemies spawn, 100 is your base",
+		})
+		box:slider("distance", {
+			Text = "Distance from path",
+			Default = 3,
+			Min = 1,
+			Max = 20,
+			Rounding = 0,
+			Suffix = " studs",
+		})
+		box:slider("priority", {
+			Text = "Priority",
+			Default = index,
+			Min = 1,
+			Max = 7,
+			Rounding = 0,
+			Tooltip = "Lower places and upgrades first",
+		})
+		box:dropdown("path", { Text = "Upgrade path", Values = UPGRADE_PATHS, Default = UPGRADE_PATHS[1] })
+		box:slider("upgradeCap", {
+			Text = "Upgrade up to",
+			Default = 15,
+			Min = 0,
+			Max = 15,
+			Rounding = 0,
+			Tooltip = "The highest upgrade per path. 0 never upgrades this slot",
+		})
+		box:slider("upgradeWave", { Text = "Upgrade from wave", Default = 0, Min = 0, Max = 100, Rounding = 0 })
+		slotBoxes[index] = box
+	end
+
+	local function config(slotKey: string): any?
+		local index = table.find(SLOTS, slotKey)
+		return index and slotBoxes[index]
+	end
+
+	-- learned spots ----------------------------------------------------------------------------------------------
+
+	local learned: { [string]: { plan.Point } } = {}
+	local learnedFor: string? = nil
+
+	local function learnedPath(stageId: string): string
+		return deps.folder .. "/autoplay/" .. stageId .. ".json"
+	end
+
+	local function loadLearned(stageId: string)
+		if learnedFor == stageId then
+			return
+		end
+		learnedFor = stageId
+		learned = {}
+		local store = sottoro.files.detect()
+		local text = store and store.read(learnedPath(stageId))
+		if text then
+			local ok, value = pcall(json().JSONDecode, json(), text)
+			if ok and type(value) == "table" then
+				learned = value
+			end
+		end
+	end
+
+	local function remember(stageId: string, slotKey: string, ground: Vector3)
+		local list: { plan.Point } = learned[slotKey] or {}
+		learned[slotKey] = list
+		for _, existing in list do
+			if math.abs(existing[1] - ground.X) < 0.5 and math.abs(existing[3] - ground.Z) < 0.5 then
+				return
+			end
+		end
+		table.insert(list, { ground.X, ground.Y, ground.Z })
+		local store = sottoro.files.detect()
+		if store then
+			store.write(learnedPath(stageId), json():JSONEncode(learned))
+		end
+	end
+
+	-- the loop ---------------------------------------------------------------------------------------------------
+
+	-- ground spots the game refused this run, by "x:z" at half a stud
+	local refused: { [string]: boolean } = {}
+	-- slot key -> clock until which it is not placed, and its refusals since the last success
+	local restingUntil: { [string]: number } = {}
+	local refusals: { [string]: number } = {}
+	-- model -> clock until which a refused upgrade is not picked again
+	local upgradeRefusedUntil: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+
+	local function spotKey(pos: Vector3): string
+		return math.floor(pos.X * 2) .. ":" .. math.floor(pos.Z * 2)
+	end
+
+	local function findSpot(slot: world.Slot, settings: any, samples: { plan.Sample }): Vector3?
+		local kind = world.placeType(slot)
+		local taken = world.takenSpots()
+		local function usable(pos: plan.Point): Vector3?
+			local ground = world.groundAt(pos[1], pos[3], kind)
+			if not ground or refused[spotKey(ground)] then
+				return nil
+			end
+			local point = { ground.X, ground.Y, ground.Z }
+			if not plan.clear(point, taken, SPACING) then
+				return nil
+			end
+			if plan.distanceToPath(samples, point) < ROAD_CLEARANCE then
+				return nil
+			end
+			if world.inNoPlaceBox(ground) then
+				return nil
+			end
+			return ground
+		end
+		if main.toggles.learn.Value then
+			for _, pos in learned[slot.key] or {} do
+				local ground = usable(pos)
+				if ground then
+					return ground
+				end
+			end
+		end
+		local range = world.unitRange(slot)
+		local bias = settings.options.pathPercent.Value / 100
+		if main.toggles.coverage.Value and range > 0 then
+			local spots = plan.coverageSpots(samples, range, settings.options.distance.Value, bias)
+			for index = 1, math.min(#spots, COVERAGE_TRIES) do
+				local ground = usable(spots[index])
+				if ground then
+					return ground
+				end
+			end
+		end
+		local anchor = plan.at(samples, bias).pos
+		for _, pos in plan.candidates(samples, anchor, settings.options.distance.Value, SEARCH_REACH, SEARCH_STEP) do
+			local ground = usable(pos)
+			if ground then
+				return ground
+			end
+		end
+		return nil
+	end
+
+	local function countBySlot(): { [string]: number }
+		local counts: { [string]: number } = {}
+		for _, model in world.myUnits() do
+			if world.alive(model) then
+				local slotNumber = tostring(world.unitValue(model, "SlotNumber") or "")
+				counts[slotNumber] = (counts[slotNumber] or 0) + 1
+			end
+		end
+		return counts
+	end
+
+	-- one placement attempt: acted, a note for the status, and saving (coins are held back for a placement)
+	local function tryPlace(samples: { plan.Sample }, stageId: string?): (boolean, string?, boolean)
+		local slots = world.slots()
+		table.sort(slots, function(a, b)
+			local ca, cb = config(a.key), config(b.key)
+			local pa = if ca then ca.options.priority.Value else 99
+			local pb = if cb then cb.options.priority.Value else 99
+			if pa ~= pb then
+				return pa < pb
+			end
+			return a.key < b.key
+		end)
+		local counts = countBySlot()
+		local wave = world.wave()
+		local waitingOn: string? = nil
+		for _, slot in slots do
+			local settings = config(slot.key)
+			if settings and settings.toggles.on.Value and wave >= settings.options.placeWave.Value then
+				local cap = settings.options.count.Value
+				if slot.placements > 0 then
+					cap = math.min(cap, slot.placements)
+				end
+				local resting = (restingUntil[slot.key] or 0) > os.clock()
+				if (counts[slot.key] or 0) < cap and not resting then
+					local name = world.unitName(slot.unitId)
+					local cost = world.placeCost(slot) or math.huge
+					if world.money() < cost then
+						waitingOn = waitingOn
+							or (name .. ": coins " .. math.floor(world.money()) .. " / " .. math.ceil(cost))
+						if main.toggles.placeAllFirst.Value then
+							return false, waitingOn, true
+						end
+					else
+						local ground = findSpot(slot, settings, samples)
+						if not ground then
+							waitingOn = waitingOn or (name .. ": no free spot")
+						else
+							local spot = ground :: Vector3
+							local model, why =
+								world.place(slot, spot + Vector3.new(0, world.hmrpHeight(slot.unitId), 0))
+							if model then
+								refusals[slot.key] = 0
+								if stageId then
+									remember(stageId, slot.key, spot)
+								end
+								return true, "placed " .. name, false
+							end
+							refused[spotKey(spot)] = true
+							refusals[slot.key] = (refusals[slot.key] or 0) + 1
+							if refusals[slot.key] >= REFUSALS_BEFORE_REST then
+								refusals[slot.key] = 0
+								restingUntil[slot.key] = os.clock() + REST
+							end
+							return true, name .. " refused: " .. tostring(why), false
+						end
+					end
+				end
+			end
+		end
+		return false, waitingOn, false
+	end
+
+	local function tryUpgrade(): (boolean, string?)
+		local wave = world.wave()
+		local now = os.clock()
+		local best: { model: Instance, path: number, cost: number, priority: number }? = nil
+		for _, model in world.myUnits() do
+			if world.alive(model) and (upgradeRefusedUntil[model] or 0) <= now then
+				local settings = config(tostring(world.unitValue(model, "SlotNumber") or ""))
+				if settings and wave >= settings.options.upgradeWave.Value then
+					local cap = settings.options.upgradeCap.Value
+					for _, path in pathOrder(settings.options.path.Value) do
+						local cost = world.upgradeCost(model, path)
+						if cost and world.upgradeLevel(model, path) <= cap then
+							local priority = settings.options.priority.Value
+							local current = best
+							if
+								current == nil
+								or priority < current.priority
+								or (priority == current.priority and cost < current.cost)
+							then
+								best = { model = model, path = path, cost = cost, priority = priority }
+							end
+							-- the first open path of the setting is the one to work on
+							break
+						end
+					end
+				end
+			end
+		end
+		if not best then
+			return false, nil
+		end
+		local pick = best :: { model: Instance, path: number, cost: number, priority: number }
+		local name = world.unitName(tostring(world.unitValue(pick.model, "UnitID")))
+		if world.money() < pick.cost then
+			return false, "upgrade " .. name .. ": coins " .. math.floor(world.money()) .. " / " .. math.ceil(pick.cost)
+		end
+		local ok, why = world.upgrade(pick.model, pick.path)
+		if not ok then
+			upgradeRefusedUntil[pick.model] = now + 20
+			return false, "upgrade refused: " .. name .. " (" .. tostring(why) .. ")"
+		end
+		return true, "upgraded " .. name .. ", path " .. pick.path
+	end
+
+	local function samplesNow(): { plan.Sample }
+		local best: { plan.Sample } = {}
+		for _, nodes in world.enemyPaths() do
+			local samples = plan.resample(nodes, SAMPLE_STEP)
+			if #samples > #best then
+				best = samples
+			end
+		end
+		return best
+	end
+
+	local function off(): boolean
+		return not main.toggles.enabled.Value
+	end
+
+	local function run()
+		local matchNow = currentMatch :: match.Match
+		local samples: { plan.Sample } = {}
+		local runId = -1
+		while not off() do
+			if matchNow:runId() ~= runId then
+				-- a replay or next stage: a new map, new refusals
+				runId = matchNow:runId()
+				samples = {}
+				table.clear(refused)
+				table.clear(restingUntil)
+				table.clear(refusals)
+			end
+			if matchNow:result() ~= nil then
+				statusLabel:SetText("Waiting for the next run")
+				task.wait(1)
+			elseif deps.macroPlaying() then
+				statusLabel:SetText("A macro is playing this run")
+				task.wait(1)
+			else
+				if #samples == 0 then
+					samples = samplesNow()
+				end
+				local stageId = world.bindingKey()
+				if stageId then
+					loadLearned(stageId)
+				end
+				local acted, note, saving = false, nil :: string?, false
+				if #samples > 0 then
+					acted, note, saving = tryPlace(samples, stageId)
+				else
+					note = "no enemy path found on this map"
+				end
+				if not acted and not saving and main.toggles.upgrade.Value then
+					local upgraded, upgradeNote = tryUpgrade()
+					acted = upgraded
+					note = upgradeNote or note
+				end
+				statusLabel:SetText(
+					"Wave " .. world.wave() .. ", coins " .. math.floor(world.money()) .. "\n" .. (note or "idle")
+				)
+				task.wait(if acted then TICK else TICK * 2)
+			end
+		end
+		statusLabel:SetText("Off")
+	end
+
+	local JOB = "animecrossover/autoplay"
+	main.toggles.enabled:OnChanged(function()
+		if main.toggles.enabled.Value and currentMatch then
+			deps.jobs:run(JOB, run)
+		elseif not main.toggles.enabled.Value then
+			deps.jobs:cancel(JOB)
+			statusLabel:SetText(if currentMatch then "Off" else "Works inside a match")
+		end
+	end)
+
+	return {
+		destroy = function()
+			deps.jobs:cancel(JOB)
+		end,
+	}
+end
+
+return engine
+end
+
+__bundleModules["games/animecrossover/autoplay/plan"] = function()
+--!strict
+-- where auto play puts units, as plain math so it runs offline (copied from the Anime Adventures autoplay plan).
+-- positions are { x, y, z } arrays
+--
+-- the enemy route is resampled into evenly spaced points with a progress from 0 (spawn) to 1 (base); a unit's
+-- spot is picked around the point at its slot's path percent, at its distance from the path, nearest first
+
+local plan = {}
+
+type Point = { number }
+
+type Sample = { pos: Point, progress: number }
+
+local function dist2(a: Point, b: Point): number
+	local dx, dz = a[1] - b[1], a[3] - b[3]
+	return dx * dx + dz * dz
+end
+
+-- the lane's parts in walking order. names are "spawn", "1".."n", "final"
+function plan.order(named: { [string]: Point }): { Point }
+	local out = {}
+	if named.spawn then
+		table.insert(out, named.spawn)
+	end
+	local index = 1
+	while named[tostring(index)] do
+		table.insert(out, named[tostring(index)])
+		index += 1
+	end
+	if named.final then
+		table.insert(out, named.final)
+	end
+	return out
+end
+
+-- evenly spaced points along the polyline, every `step` studs
+function plan.resample(nodes: { Point }, step: number): { Sample }
+	local samples: { Sample } = {}
+	if #nodes == 0 then
+		return samples
+	end
+	local total = 0
+	for i = 2, #nodes do
+		total += math.sqrt(dist2(nodes[i - 1], nodes[i]))
+	end
+	if total == 0 then
+		return { { pos = nodes[1], progress = 0 } }
+	end
+	local walked = 0
+	table.insert(samples, { pos = nodes[1], progress = 0 })
+	local nextAt = step
+	for i = 2, #nodes do
+		local a, b = nodes[i - 1], nodes[i]
+		local length = math.sqrt(dist2(a, b))
+		while length > 0 and nextAt <= walked + length do
+			local t = (nextAt - walked) / length
+			table.insert(samples, {
+				pos = { a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t },
+				progress = nextAt / total,
+			})
+			nextAt += step
+		end
+		walked += length
+	end
+	local last = nodes[#nodes]
+	if samples[#samples].progress < 1 then
+		table.insert(samples, { pos = last, progress = 1 })
+	end
+	return samples
+end
+
+function plan.at(samples: { Sample }, progress: number): Sample
+	local best = samples[1]
+	local bestGap = math.huge
+	for _, sample in samples do
+		local gap = math.abs(sample.progress - progress)
+		if gap < bestGap then
+			best = sample
+			bestGap = gap
+		end
+	end
+	return best
+end
+
+-- how close a spot is to the route, in studs
+function plan.distanceToPath(samples: { Sample }, pos: Point): number
+	local best = math.huge
+	for _, sample in samples do
+		local d = dist2(sample.pos, pos)
+		if d < best then
+			best = d
+		end
+	end
+	return math.sqrt(best)
+end
+
+-- spots around the anchor, nearest the wanted distance from the path first. rings every `step`
+-- studs out to `reach`; each ring is walked in 16 directions. the caller checks each against the
+-- game (ground, road, other units) and takes the first that holds
+function plan.candidates(samples: { Sample }, anchor: Point, distance: number, reach: number, step: number): { Point }
+	local scored: { { pos: Point, score: number } } = {}
+	local ring = step
+	while ring <= reach do
+		local around = math.max(8, math.floor(2 * math.pi * ring / step))
+		for k = 0, around - 1 do
+			local angle = (k / around) * 2 * math.pi
+			local pos = { anchor[1] + math.cos(angle) * ring, anchor[2], anchor[3] + math.sin(angle) * ring }
+			local off = math.abs(plan.distanceToPath(samples, pos) - distance)
+			-- keeping to the wanted distance matters more than staying close to the anchor
+			table.insert(scored, { pos = pos, score = off * 3 + ring })
+		end
+		ring += step
+	end
+	table.sort(scored, function(a, b)
+		return a.score < b.score
+	end)
+	local out = {}
+	for _, entry in scored do
+		table.insert(out, entry.pos)
+	end
+	return out
+end
+
+-- route samples within range of pos: how much of the path a unit standing there covers
+function plan.coverage(samples: { Sample }, pos: Point, range: number): number
+	local limit = range * range
+	local count = 0
+	for _, sample in samples do
+		if dist2(sample.pos, pos) <= limit then
+			count += 1
+		end
+	end
+	return count
+end
+
+-- spots `distance` off the route, most route in `range` first; ties go to the spot nearest `bias`
+-- (0 spawn .. 1 base). shielded or tanky waves want the unit where the path folds into its range
+function plan.coverageSpots(samples: { Sample }, range: number, distance: number, bias: number): { Point }
+	local scored: { { pos: Point, score: number, lean: number } } = {}
+	local directions = 12
+	for index = 1, #samples, 2 do
+		local sample = samples[index]
+		for k = 0, directions - 1 do
+			local angle = (k / directions) * 2 * math.pi
+			local pos = {
+				sample.pos[1] + math.cos(angle) * distance,
+				sample.pos[2],
+				sample.pos[3] + math.sin(angle) * distance,
+			}
+			-- off the road by at least most of the wanted distance (another bend may run closer)
+			if plan.distanceToPath(samples, pos) >= distance * 0.75 then
+				table.insert(scored, {
+					pos = pos,
+					score = plan.coverage(samples, pos, range),
+					lean = math.abs(sample.progress - bias),
+				})
+			end
+		end
+	end
+	table.sort(scored, function(a, b)
+		if a.score ~= b.score then
+			return a.score > b.score
+		end
+		return a.lean < b.lean
+	end)
+	local out = {}
+	for _, entry in scored do
+		table.insert(out, entry.pos)
+	end
+	return out
+end
+
+-- true when pos keeps `spacing` studs from every taken spot
+function plan.clear(pos: Point, taken: { Point }, spacing: number): boolean
+	local limit = spacing * spacing
+	for _, other in taken do
+		if dist2(pos, other) < limit then
+			return false
+		end
+	end
+	return true
+end
+
+type Upgradable = {
+	key: any,
+	-- lower goes first
+	priority: number,
+	cost: number?,
+	level: number,
+	cap: number,
+	farm: boolean,
+}
+
+-- the next unit to upgrade. farms first when asked, then priority, then the cheapest. nil when every
+-- unit is capped or maxed
+function plan.nextUpgrade(units: { Upgradable }, farmsFirst: boolean): Upgradable?
+	local best: Upgradable? = nil
+	for _, unit in units do
+		if unit.cost ~= nil and unit.level < unit.cap then
+			if best == nil then
+				best = unit
+			else
+				local current = best :: Upgradable
+				local better = false
+				if farmsFirst and unit.farm ~= current.farm then
+					better = unit.farm
+				elseif unit.priority ~= current.priority then
+					better = unit.priority < current.priority
+				else
+					better = (unit.cost :: number) < (current.cost :: number)
+				end
+				if better then
+					best = unit
+				end
+			end
+		end
+	end
+	return best
+end
+
+return plan
 end
 
 return __bundleRequire("games/animecrossover/animecrossover")
