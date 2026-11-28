@@ -6414,7 +6414,8 @@ local hub = sottoro.init({
 					"auto summon with wanted units, a reserve and a cap, and going back to the lobby when one is on the banner (untested)",
 					"Discord webhook for stage results and summon hits (untested)",
 					"autoplay: places your hotbar around the enemy path by path percent, distance, coverage and priority, and upgrades by priority, path and cap (untested)",
-					"auto ability (the game's auto ultimate, or pressing ready ones) and auto upgrade (cheapest first, a path, a cap and a coin reserve, or the game's auto upgrade) (untested)",
+					"auto ability: the game's auto ultimate on every placed unit (untested)",
+					"fewer options: most settings are now fixed defaults; Join is one list plus a difficulty",
 				},
 			},
 			{
@@ -6484,9 +6485,7 @@ local autoplay = autoplayModule.build({
 })
 
 local run = automationModule.build({
-	start = ui:groupbox("Run", "left", "Start", "play"),
-	waves = ui:groupbox("Run", "left", "Waves", "waves"),
-	finish = ui:groupbox("Run", "right", "When the run ends", "flag"),
+	start = ui:groupbox("Run", "left", "Run", "flag"),
 }, {
 	jobs = hub.jobs,
 	notify = hub.notify,
@@ -6498,12 +6497,10 @@ local run = automationModule.build({
 })
 
 local unitControls = unitsModule.build({
-	ability = ui:groupbox("Run", "right", "Auto ability", "zap"),
-	upgrade = ui:groupbox("Run", "right", "Auto upgrade", "arrow-up"),
+	ability = ui:groupbox("Run", "right", "Abilities", "zap"),
 }, {
 	jobs = hub.jobs,
 	match = currentMatch,
-	macroPlaying = macros.playing,
 })
 
 summons = summonModule.build({
@@ -8600,6 +8597,7 @@ type Webhook = {
 }
 
 local MAX_LINES = 15
+local SEND = { "Results and summon hits", "Wins and summon hits", "Results only", "Summon hits only" }
 local GREEN, RED, GOLD = 0x5cd75c, 0xe05a5a, 0xe0c14a
 
 local function requester(): ((any) -> any)?
@@ -8669,9 +8667,12 @@ function webhook.build(box: any, deps: Deps): Webhook
 		Placeholder = "your user id, for wins and summon hits",
 		Finished = false,
 	})
-	box:toggle("results", { Text = "Send stage results", Default = true })
-	box:toggle("losses", { Text = "Include losses", Default = true })
-	box:toggle("summons", { Text = "Send summon hits", Default = true })
+	box:dropdown("send", {
+		Text = "Send",
+		Values = SEND,
+		Default = SEND[1],
+		Tooltip = "What goes to Discord. Nothing is sent until a URL is typed",
+	})
 	local statusLabel = box:label("", true)
 
 	local function send(embed: { [string]: any }, ping: boolean): boolean
@@ -8736,7 +8737,8 @@ function webhook.build(box: any, deps: Deps): Webhook
 		table.insert(
 			connections,
 			currentMatch:onEnd(function(result: match.Result)
-				if not box.toggles.results.Value or (not result.won and not box.toggles.losses.Value) then
+				local send = box.options.send.Value or SEND[1]
+				if send == "Summon hits only" or (send == "Wins and summon hits" and not result.won) then
 					return
 				end
 				local matchNow = currentMatch :: match.Match
@@ -8780,7 +8782,7 @@ function webhook.build(box: any, deps: Deps): Webhook
 
 	return {
 		summonHit = function(title: string, lines: { string })
-			if box.toggles.summons.Value then
+			if (box.options.send.Value or SEND[1]) ~= "Results only" then
 				send({
 					title = title,
 					description = table.concat(lines, "\n"),
@@ -8988,246 +8990,89 @@ end
 
 __bundleModules["games/animecrossover/run/units"] = function()
 --!strict
--- the Run tab's unit cards: auto ability (ultimates) and auto upgrade for every unit you have placed
---
--- auto ability turns on the game's own auto ultimate switch on each ultimate (AutoUltToggle), or presses ready
--- ultimates itself (UseUltimate) for the ones without a choice menu. auto upgrade either sets the game's own auto
--- upgrade path on each unit (SetAutoUpgrade) or upgrades by itself, cheapest first, keeping a coin reserve. both
--- are the game's own unit panel calls (UnitGameplayActions); NOT live tested yet
+-- the Run tab's Auto ability: turns on the game's own auto ultimate switch (AutoUltToggle) on every ultimate of every
+-- unit you place, the way the unit panel's auto button does, and turns off the ones it turned on when switched off.
+-- the game's switch also handles ultimates with a target menu. auto upgrade lives in Autoplay and the macro now
+-- (trimmed 2026-11-28). NOT live tested: the test account's units had no ultimates
 
-local sottoro = __bundleRequire("sottoro")
 local match = __bundleRequire("games/animecrossover/match")
-local rules = __bundleRequire("games/animecrossover/rules")
 local world = __bundleRequire("games/animecrossover/world")
-
-local await = sottoro.await
 
 local units = {}
 
 type Deps = {
 	jobs: any,
 	match: match.Match?,
-	-- true while a macro is playing this run, so auto upgrade does not spend its coins
-	macroPlaying: (() -> boolean)?,
 }
 
-local ABILITY_MODES = { "Turn on the game's auto ultimate", "Press ready ultimates myself" }
-local UPGRADE_MODES = { "Upgrade it myself", "Use the game's auto upgrade" }
-local TICK = 0.5
--- seconds before the same ultimate is pressed again, and before a refused upgrade is tried again
-local PRESS_GAP = 2
-local RETRY_GAP = 5
+local TICK = 1
+-- seconds before the same ultimate's switch is sent again
+local SWITCH_GAP = 3
 
-function units.build(boxes: { ability: any, upgrade: any }, deps: Deps): { destroy: () -> () }
-	local ability, upgrade = boxes.ability, boxes.upgrade
+function units.build(boxes: { ability: any }, deps: Deps): { destroy: () -> () }
+	local ability = boxes.ability
 	local currentMatch = deps.match
 
-	ability:toggle("enabled", { Text = "Auto ability", Default = false })
-	ability:dropdown("mode", {
-		Text = "How",
-		Values = ABILITY_MODES,
-		Default = ABILITY_MODES[1],
-		Tooltip = "The game's switch handles ultimates with a target menu too; pressing only fires the others",
+	ability:toggle("enabled", {
+		Text = "Auto ability",
+		Default = false,
+		Tooltip = "Turns on the game's auto ultimate for every unit you place",
 	})
-	ability:slider("fromWave", { Text = "From wave", Default = 1, Min = 1, Max = 100, Rounding = 0 })
-	local abilityLabel = ability:label(if currentMatch then "Idle" else "Works inside a match", true)
+	local abilityLabel = ability:label(if currentMatch then "" else "Works inside a match", true)
 
-	upgrade:toggle("enabled", { Text = "Auto upgrade", Default = false })
-	upgrade:dropdown("mode", { Text = "How", Values = UPGRADE_MODES, Default = UPGRADE_MODES[1] })
-	upgrade:dropdown("path", {
-		Text = "Path",
-		Values = rules.UPGRADE_PATHS,
-		Default = "Top, then bottom",
-		Tooltip = "Top and bottom are the two upgrade paths in the unit panel. The game's own auto upgrade takes one",
-	})
-	upgrade:slider("fromWave", { Text = "From wave", Default = 1, Min = 1, Max = 100, Rounding = 0 })
-	upgrade:slider("maxLevel", {
-		Text = "Stop at upgrade (0 = all)",
-		Default = 0,
-		Min = 0,
-		Max = 15,
-		Rounding = 0,
-		Tooltip = "The highest upgrade per path it buys",
-	})
-	upgrade:slider("reserve", {
-		Text = "Keep coins",
-		Default = 0,
-		Min = 0,
-		Max = 100000,
-		Rounding = 0,
-		Tooltip = "Coins never spent on upgrades, for placing more units",
-	})
-	upgrade:toggle("pauseForMacro", {
-		Text = "Wait while a macro plays",
-		Default = true,
-		Tooltip = "A playing macro buys its own upgrades; this keeps auto upgrade from spending its coins",
-	})
-	local upgradeLabel = upgrade:label(if currentMatch then "Idle" else "Works inside a match", true)
+	-- ultimate object -> when its switch was last sent; only these are turned back off
+	local switched: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
 
-	-- ultimate object -> when it was last pressed or switched
-	local lastTouched: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
-	-- model -> path -> when an upgrade there was last refused (models share names, so keyed by the model)
-	local refusedAt: { [Instance]: { [number]: number } } = setmetatable({}, { __mode = "k" }) :: any
-
-	local function abilityTick()
+	local function tick()
 		if not ability.toggles.enabled.Value then
 			return
 		end
-		if world.wave() < ability.options.fromWave.Value then
-			abilityLabel:SetText("Waiting for wave " .. ability.options.fromWave.Value)
-			return
-		end
-		local press = ability.options.mode.Value == ABILITY_MODES[2]
 		local now = os.clock()
-		local switched, pressed, total = 0, 0, 0
+		local total, sent = 0, 0
 		for _, model in world.myUnits() do
 			if world.alive(model) then
 				for _, ultimate in world.ultimates(model) do
 					total += 1
-					local last = lastTouched[ultimate.object] or -math.huge
-					if press then
-						if ultimate.ready and not ultimate.menu and now - last >= PRESS_GAP then
-							lastTouched[ultimate.object] = now
-							if world.useUltimate(model, ultimate) then
-								pressed += 1
-							end
-						end
-					elseif not ultimate.auto and now - last >= PRESS_GAP then
-						lastTouched[ultimate.object] = now
+					if not ultimate.auto and now - (switched[ultimate.object] or -math.huge) >= SWITCH_GAP then
+						switched[ultimate.object] = now
 						if world.setAutoUltimate(model, ultimate, true) then
-							switched += 1
+							sent += 1
 						end
 					end
 				end
 			end
 		end
-		if total == 0 then
-			abilityLabel:SetText("No ultimates on your units yet")
-		elseif press then
-			if pressed > 0 then
-				abilityLabel:SetText("Pressed " .. pressed .. " ultimate" .. (if pressed == 1 then "" else "s"))
-			end
-		else
-			abilityLabel:SetText(
-				if switched > 0
-					then "Turned on auto for " .. switched .. " ultimates"
-					else total .. " ultimates on auto"
-			)
-		end
-	end
-
-	local function upgradeTick()
-		if not upgrade.toggles.enabled.Value then
-			return
-		end
-		if world.wave() < upgrade.options.fromWave.Value then
-			upgradeLabel:SetText("Waiting for wave " .. upgrade.options.fromWave.Value)
-			return
-		end
-		local setting = upgrade.options.path.Value or "Top, then bottom"
-		if upgrade.options.mode.Value == UPGRADE_MODES[2] then
-			-- the game's auto upgrade takes one path: the first of the setting
-			local path = if setting == "Bottom" or setting == "Bottom, then top" then 2 else 1
-			local set = 0
-			for _, model in world.myUnits() do
-				if world.alive(model) and world.gameAutoUpgradePath(model) ~= path then
-					if world.setGameAutoUpgrade(model, path) then
-						set += 1
-					end
-				end
-			end
-			upgradeLabel:SetText(
-				if set > 0 then "Set auto upgrade on " .. set .. " units" else "Game auto upgrade is on"
-			)
-			return
-		end
-		if upgrade.toggles.pauseForMacro.Value and deps.macroPlaying and deps.macroPlaying() then
-			upgradeLabel:SetText("Waiting: a macro is playing")
-			return
-		end
-		local now = os.clock()
-		local views: { rules.UnitView } = {}
-		for _, model in world.myUnits() do
-			if world.alive(model) then
-				local cost: { number? } = {}
-				local level = {}
-				for path = 1, 2 do
-					local refusals = refusedAt[model]
-					local refused = refusals ~= nil and now - (refusals[path] or -math.huge) < RETRY_GAP
-					cost[path] = if refused then nil else world.upgradeCost(model, path)
-					level[path] = world.upgradeLevel(model, path)
-				end
-				table.insert(views, { key = model, cost = cost, level = level })
-			end
-		end
-		local model, path, cost = rules.nextUpgrade(
-			views,
-			setting,
-			world.money(),
-			upgrade.options.reserve.Value,
-			upgrade.options.maxLevel.Value
+		abilityLabel:SetText(
+			if total == 0
+				then "No ultimates on your units yet"
+				elseif sent > 0 then "Turned on auto for " .. sent .. " ultimates"
+				else total .. " ultimates on auto"
 		)
-		if not model then
-			upgradeLabel:SetText(if #views == 0 then "No units placed" else "Waiting for coins")
-			return
-		end
-		local ok, why = world.upgrade(model, path :: number)
-		if ok then
-			upgradeLabel:SetText(
-				string.format(
-					"Upgraded %s, path %d, for %d",
-					world.unitName(world.unitValue(model, "UnitID")),
-					path,
-					cost
-				)
-			)
-		else
-			local refusals = refusedAt[model] or {}
-			refusals[path :: number] = now
-			refusedAt[model] = refusals
-			upgradeLabel:SetText("Upgrade refused: " .. tostring(why))
-		end
 	end
 
 	local loop: thread? = nil
 	if currentMatch then
 		loop = task.spawn(function()
 			while true do
-				pcall(abilityTick)
-				pcall(upgradeTick)
-				await.seconds(TICK)
+				pcall(tick)
+				task.wait(TICK)
 			end
 		end)
 	end
 
-	-- turning a mode off undoes the game switches it turned on
 	ability.toggles.enabled:OnChanged(function()
 		if ability.toggles.enabled.Value or not currentMatch then
 			return
 		end
-		if ability.options.mode.Value == ABILITY_MODES[1] then
-			for _, model in world.myUnits() do
-				for _, ultimate in world.ultimates(model) do
-					if ultimate.auto and lastTouched[ultimate.object] then
-						world.setAutoUltimate(model, ultimate, false)
-					end
+		for _, model in world.myUnits() do
+			for _, ultimate in world.ultimates(model) do
+				if ultimate.auto and switched[ultimate.object] then
+					world.setAutoUltimate(model, ultimate, false)
 				end
 			end
 		end
-		abilityLabel:SetText("Idle")
-	end)
-	upgrade.toggles.enabled:OnChanged(function()
-		if upgrade.toggles.enabled.Value or not currentMatch then
-			return
-		end
-		if upgrade.options.mode.Value == UPGRADE_MODES[2] then
-			for _, model in world.myUnits() do
-				if world.gameAutoUpgradePath(model) ~= nil then
-					world.setGameAutoUpgrade(model, nil)
-				end
-			end
-		end
-		upgradeLabel:SetText("Idle")
+		table.clear(switched)
+		abilityLabel:SetText("")
 	end)
 
 	return {
@@ -9240,6 +9085,370 @@ function units.build(boxes: { ability: any, upgrade: any }, deps: Deps): { destr
 end
 
 return units
+end
+
+__bundleModules["games/animecrossover/lobby/summon"] = function()
+--!strict
+-- the Summon tab (trimmed 2026-11-28: summons only while a wanted unit is on the banner, 10 at a time when affordable,
+-- stops on a hit, no cap): auto summon on a banner, stop when a wanted unit is pulled, and in a match, go back to the lobby
+-- at the end of a run when a wanted unit is on the banner, so it can be summoned
+--
+-- the banner rotates every hour. each rotation (its banner name plus its units) is remembered in
+-- <folder>/summon.json once it is finished with (a wanted unit pulled, out of gems or at the cap), so a farm is
+-- not pulled back to the lobby again for a rotation already summoned on
+--
+-- NOT live tested: summoning spends gems, and the test account had 100 (one pull). the call shape is the game's
+-- own summon button (world.summon)
+
+local sottoro = __bundleRequire("sottoro")
+local rules = __bundleRequire("games/animecrossover/rules")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+local services = sottoro.services
+
+local summon = {}
+
+type Deps = {
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	ready: (fn: () -> ()) -> (),
+	folder: string,
+	-- a summon hit for the webhook: title and lines
+	alert: ((title: string, lines: { string }) -> ())?,
+}
+
+type Summon = {
+	-- true while it is summoning, so auto join waits
+	busy: () -> boolean,
+	-- true when the run should end in the lobby: a wanted unit is on the banner and its rotation is not done
+	wantsLobby: () -> boolean,
+	destroy: () -> (),
+}
+
+local JOB = "animecrossover/lobby/summon"
+local BANNERS: { [string]: string } = { Standard = "Banner1", Ethereal = "EtherealBanner" }
+local BANNER_NAMES = { "Standard", "Ethereal" }
+-- seconds between summon calls, like a player pressing the button again after the animation
+local SUMMON_GAP = 1.5
+local REFRESH = 5
+
+function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps): Summon
+	local run, wanted, bannerBox = boxes.run, boxes.wanted, boxes.banner
+	local store = sottoro.files.detect()
+	local http = services.get("HttpService")
+	local statePath = deps.folder .. "/summon.json"
+	-- the hour the banner was last seen in the lobby. the match place has no ReplicatedInfo (no banners), so a
+	-- match can only tell that the hour has turned since, and the banner may have something new
+	local seenPath = deps.folder .. "/banner_seen.json"
+
+	-- rotation key -> { done = summons made, finished = true once it is over }
+	local rotations: { [string]: { done: number, finished: boolean? } } = {}
+	if store then
+		local text = store.read(statePath)
+		if text then
+			local ok, value = pcall(http.JSONDecode, http, text)
+			if ok and type(value) == "table" then
+				rotations = value
+			end
+		end
+	end
+	local function hourNow(): number
+		return math.floor(workspace:GetServerTimeNow() / 3600)
+	end
+
+	local function seenHour(): number?
+		local text = store and store.read(seenPath)
+		if not text then
+			return nil
+		end
+		local ok, value = pcall(http.JSONDecode, http, text)
+		return if ok and type(value) == "table" then tonumber(value.hour) else nil
+	end
+
+	local function markSeen()
+		if store then
+			store.write(seenPath, http:JSONEncode({ hour = hourNow() }))
+		end
+	end
+
+	local function saveRotations()
+		if store then
+			-- keep only the last few rotations
+			local count = 0
+			for _ in rotations do
+				count += 1
+			end
+			if count > 50 then
+				rotations = {}
+			end
+			store.write(statePath, http:JSONEncode(rotations))
+		end
+	end
+
+	local unitLabels: { string } = {}
+	local idByLabel: { [string]: string } = {}
+	for _, unit in world.allUnits() do
+		local label = string.format("%s (%s)", unit.name, unit.rarity or "?")
+		if idByLabel[label] then
+			label = label .. " " .. unit.id
+		end
+		table.insert(unitLabels, label)
+		idByLabel[label] = unit.id
+	end
+
+	run:toggle("enabled", {
+		Text = "Auto summon",
+		Default = false,
+		Tooltip = "In the lobby: summons on the banner below until a wanted unit comes, the cap or the reserve",
+	})
+	run:dropdown("banner", { Text = "Banner", Values = BANNER_NAMES, Default = "Standard" })
+	run:slider("reserve", {
+		Text = "Keep at least",
+		Default = 0,
+		Min = 0,
+		Max = 100000,
+		Rounding = 0,
+		Tooltip = "Gems (or Ethereal Coins) never spent",
+	})
+	local statusLabel = run:label(if world.isLobby() then "Idle" else "In a match: summons run in the lobby", true)
+
+	wanted:dropdown("units", {
+		Text = "Wanted units",
+		Values = unitLabels,
+		Multi = true,
+		Default = {},
+		Tooltip = "Units worth summoning for. Pick from every unit in the game",
+	})
+	wanted:toggle("lobby", {
+		Text = "Go back to the lobby for them",
+		Default = false,
+		Tooltip = "In a match: when a run ends and a wanted unit is on the banner, go to the lobby to summon it",
+	})
+
+	local bannerLabel = bannerBox:label("Reading the banner...", true)
+
+	local function wantedSet(): { [string]: boolean }
+		local out: { [string]: boolean } = {}
+		local value = wanted.options.units.Value
+		if type(value) == "table" then
+			for label, on in value do
+				local id = idByLabel[label]
+				if on and id then
+					out[id] = true
+				end
+			end
+		end
+		return out
+	end
+
+	local function currentBanner(): world.Banner?
+		local banners = world.banners()
+		return banners[BANNERS[run.options.banner.Value or "Standard"] or "Banner1"]
+	end
+
+	local function rotationOf(banner: world.Banner): string
+		return rules.bannerKey(banner.name, banner.units)
+	end
+
+	local function refreshBanner()
+		local banner = currentBanner()
+		if not banner then
+			bannerLabel:SetText(
+				if world.isLobby() then "No banner found" else "The banner is only shown in the lobby"
+			)
+			return
+		end
+		markSeen()
+		local want = wantedSet()
+		local lines = {}
+		for _, id in banner.units do
+			table.insert(
+				lines,
+				(if want[id] then "* " else "  ")
+					.. world.unitName(id)
+					.. " ("
+					.. tostring(world.unitRarity(id) or "?")
+					.. ")"
+			)
+		end
+		local rotation = rotations[rotationOf(banner)]
+		table.insert(
+			lines,
+			string.format(
+				"%d %s a summon, changes every hour%s",
+				banner.price,
+				banner.currency,
+				if rotation
+					then string.format(
+						"\nThis rotation: %d summoned%s",
+						rotation.done,
+						if rotation.finished then ", done" else ""
+					)
+					else ""
+			)
+		)
+		bannerLabel:SetText(table.concat(lines, "\n"))
+	end
+
+	local function finish(banner: world.Banner, why: string)
+		local key = rotationOf(banner)
+		local rotation = rotations[key] or { done = 0 }
+		rotation.finished = true
+		rotations[key] = rotation
+		saveRotations()
+		statusLabel:SetText("Done with this banner: " .. why)
+	end
+
+	local function off(): boolean
+		return not run.toggles.enabled.Value or not world.isLobby()
+	end
+
+	local function summonLoop()
+		while not off() do
+			local banner = currentBanner()
+			if not banner then
+				statusLabel:SetText("No banner found")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			local want = wantedSet()
+			local onBanner = rules.wantedOn(banner.units, want)
+			local key = rotationOf(banner)
+			local rotation = rotations[key] or { done = 0 }
+			if next(want) == nil then
+				statusLabel:SetText("Pick the units you want under Wanted units")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			if #onBanner == 0 then
+				statusLabel:SetText("Waiting for a wanted unit on the banner")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			if rotation.finished then
+				statusLabel:SetText("This rotation is done; waiting for the next banner")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			local currencies = world.currencies()
+			local have = currencies and tonumber(currencies[banner.currency]) or 0
+			local amount, why = rules.nextSummon({
+				have = have,
+				price = banner.price,
+				batch = banner.max,
+				reserve = run.options.reserve.Value,
+				done = rotation.done,
+				cap = 0,
+			})
+			if amount < 1 then
+				finish(banner, tostring(why) .. " (" .. math.floor(have) .. " " .. banner.currency .. ")")
+				continue
+			end
+			statusLabel:SetText(string.format("Summoning %d (%d %s)", amount, math.floor(have), banner.currency))
+			local pulled, problem = world.summon(banner.name, amount)
+			if not pulled then
+				statusLabel:SetText("The game refused: " .. tostring(problem))
+				deps.notify("Summon", tostring(problem))
+				finish(banner, tostring(problem))
+				continue
+			end
+			rotation.done += #pulled
+			rotations[key] = rotation
+			saveRotations()
+			local hits = {}
+			for _, id in pulled do
+				if want[id] then
+					table.insert(hits, world.unitName(id))
+				end
+			end
+			if #hits > 0 then
+				local text = "Pulled " .. table.concat(hits, ", ")
+				deps.notify("Summon hit", text)
+				if deps.alert then
+					local names = {}
+					for _, id in pulled do
+						table.insert(names, world.unitName(id))
+					end
+					deps.alert("Summon hit", { text, "All: " .. table.concat(names, ", ") })
+				end
+				do
+					finish(banner, text)
+					continue
+				end
+			end
+			refreshBanner()
+			await.seconds(SUMMON_GAP, { abort = off })
+		end
+	end
+
+	local function start()
+		if run.toggles.enabled.Value and world.isLobby() then
+			deps.jobs:run(JOB, summonLoop)
+		end
+	end
+
+	run.toggles.enabled:OnChanged(function()
+		if run.toggles.enabled.Value then
+			start()
+		else
+			deps.jobs:cancel(JOB)
+			statusLabel:SetText("Idle")
+		end
+	end)
+	wanted.options.units:OnChanged(refreshBanner)
+	run.options.banner:OnChanged(refreshBanner)
+
+	local refresher = task.spawn(function()
+		while true do
+			pcall(refreshBanner)
+			task.wait(REFRESH)
+		end
+	end)
+	deps.ready(start)
+
+	return {
+		busy = function(): boolean
+			if not run.toggles.enabled.Value or not world.isLobby() then
+				return false
+			end
+			-- holds the lobby while there is a rotation to summon on
+			local banner = currentBanner()
+			if not banner then
+				return false
+			end
+			local rotation = rotations[rotationOf(banner)]
+			if rotation and rotation.finished then
+				return false
+			end
+			return #rules.wantedOn(banner.units, wantedSet()) > 0
+		end,
+		wantsLobby = function(): boolean
+			if not wanted.toggles.lobby.Value or next(wantedSet()) == nil then
+				return false
+			end
+			local banner = currentBanner()
+			if not banner then
+				-- in a match: go and look once the hour has turned since the banner was last seen
+				local seen = seenHour()
+				return seen == nil or seen < hourNow()
+			end
+			if #rules.wantedOn(banner.units, wantedSet()) == 0 then
+				return false
+			end
+			local rotation = rotations[rotationOf(banner)]
+			return not (rotation and rotation.finished)
+		end,
+		destroy = function()
+			deps.jobs:cancel(JOB)
+			if coroutine.status(refresher) ~= "dead" then
+				pcall(task.cancel, refresher)
+			end
+		end,
+	}
+end
+
+return summon
 end
 
 __bundleModules["games/animecrossover/rules"] = function()
@@ -9422,382 +9631,6 @@ function rules.shouldSkip(wave: number, skipUntil: number): boolean
 end
 
 return rules
-end
-
-__bundleModules["games/animecrossover/lobby/summon"] = function()
---!strict
--- the Summon tab: auto summon on a banner, stop when a wanted unit is pulled, and in a match, go back to the lobby
--- at the end of a run when a wanted unit is on the banner, so it can be summoned
---
--- the banner rotates every hour. each rotation (its banner name plus its units) is remembered in
--- <folder>/summon.json once it is finished with (a wanted unit pulled, out of gems or at the cap), so a farm is
--- not pulled back to the lobby again for a rotation already summoned on
---
--- NOT live tested: summoning spends gems, and the test account had 100 (one pull). the call shape is the game's
--- own summon button (world.summon)
-
-local sottoro = __bundleRequire("sottoro")
-local rules = __bundleRequire("games/animecrossover/rules")
-local world = __bundleRequire("games/animecrossover/world")
-
-local await = sottoro.await
-local services = sottoro.services
-
-local summon = {}
-
-type Deps = {
-	jobs: any,
-	notify: (title: string, text: string) -> (),
-	ready: (fn: () -> ()) -> (),
-	folder: string,
-	-- a summon hit for the webhook: title and lines
-	alert: ((title: string, lines: { string }) -> ())?,
-}
-
-type Summon = {
-	-- true while it is summoning, so auto join waits
-	busy: () -> boolean,
-	-- true when the run should end in the lobby: a wanted unit is on the banner and its rotation is not done
-	wantsLobby: () -> boolean,
-	destroy: () -> (),
-}
-
-local JOB = "animecrossover/lobby/summon"
-local BANNERS: { [string]: string } = { Standard = "Banner1", Ethereal = "EtherealBanner" }
-local BANNER_NAMES = { "Standard", "Ethereal" }
--- seconds between summon calls, like a player pressing the button again after the animation
-local SUMMON_GAP = 1.5
-local REFRESH = 5
-
-function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps): Summon
-	local run, wanted, bannerBox = boxes.run, boxes.wanted, boxes.banner
-	local store = sottoro.files.detect()
-	local http = services.get("HttpService")
-	local statePath = deps.folder .. "/summon.json"
-	-- the hour the banner was last seen in the lobby. the match place has no ReplicatedInfo (no banners), so a
-	-- match can only tell that the hour has turned since, and the banner may have something new
-	local seenPath = deps.folder .. "/banner_seen.json"
-
-	-- rotation key -> { done = summons made, finished = true once it is over }
-	local rotations: { [string]: { done: number, finished: boolean? } } = {}
-	if store then
-		local text = store.read(statePath)
-		if text then
-			local ok, value = pcall(http.JSONDecode, http, text)
-			if ok and type(value) == "table" then
-				rotations = value
-			end
-		end
-	end
-	local function hourNow(): number
-		return math.floor(workspace:GetServerTimeNow() / 3600)
-	end
-
-	local function seenHour(): number?
-		local text = store and store.read(seenPath)
-		if not text then
-			return nil
-		end
-		local ok, value = pcall(http.JSONDecode, http, text)
-		return if ok and type(value) == "table" then tonumber(value.hour) else nil
-	end
-
-	local function markSeen()
-		if store then
-			store.write(seenPath, http:JSONEncode({ hour = hourNow() }))
-		end
-	end
-
-	local function saveRotations()
-		if store then
-			-- keep only the last few rotations
-			local count = 0
-			for _ in rotations do
-				count += 1
-			end
-			if count > 50 then
-				rotations = {}
-			end
-			store.write(statePath, http:JSONEncode(rotations))
-		end
-	end
-
-	local unitLabels: { string } = {}
-	local idByLabel: { [string]: string } = {}
-	for _, unit in world.allUnits() do
-		local label = string.format("%s (%s)", unit.name, unit.rarity or "?")
-		if idByLabel[label] then
-			label = label .. " " .. unit.id
-		end
-		table.insert(unitLabels, label)
-		idByLabel[label] = unit.id
-	end
-
-	run:toggle("enabled", {
-		Text = "Auto summon",
-		Default = false,
-		Tooltip = "In the lobby: summons on the banner below until a wanted unit comes, the cap or the reserve",
-	})
-	run:dropdown("banner", { Text = "Banner", Values = BANNER_NAMES, Default = "Standard" })
-	run:dropdown("batch", {
-		Text = "Per summon",
-		Values = { "1", "10" },
-		Default = "10",
-		Tooltip = "Summons per call, like the 1x and 10x buttons",
-	})
-	run:toggle("onlyWanted", {
-		Text = "Only when a wanted unit is on the banner",
-		Default = true,
-	})
-	run:toggle("stopOnHit", { Text = "Stop when a wanted unit is pulled", Default = true })
-	run:slider("reserve", {
-		Text = "Keep at least",
-		Default = 0,
-		Min = 0,
-		Max = 100000,
-		Rounding = 0,
-		Tooltip = "Gems (or Ethereal Coins) never spent",
-	})
-	run:slider("cap", {
-		Text = "Max summons per banner rotation (0 = no cap)",
-		Default = 100,
-		Min = 0,
-		Max = 2000,
-		Rounding = 0,
-	})
-	local statusLabel = run:label(if world.isLobby() then "Idle" else "In a match: summons run in the lobby", true)
-
-	wanted:dropdown("units", {
-		Text = "Wanted units",
-		Values = unitLabels,
-		Multi = true,
-		Default = {},
-		Tooltip = "Units worth summoning for. Pick from every unit in the game",
-	})
-	wanted:toggle("lobby", {
-		Text = "Go back to the lobby for them",
-		Default = false,
-		Tooltip = "In a match: when a run ends and a wanted unit is on the banner, go to the lobby to summon it",
-	})
-
-	local bannerLabel = bannerBox:label("Reading the banner...", true)
-
-	local function wantedSet(): { [string]: boolean }
-		local out: { [string]: boolean } = {}
-		local value = wanted.options.units.Value
-		if type(value) == "table" then
-			for label, on in value do
-				local id = idByLabel[label]
-				if on and id then
-					out[id] = true
-				end
-			end
-		end
-		return out
-	end
-
-	local function currentBanner(): world.Banner?
-		local banners = world.banners()
-		return banners[BANNERS[run.options.banner.Value or "Standard"] or "Banner1"]
-	end
-
-	local function rotationOf(banner: world.Banner): string
-		return rules.bannerKey(banner.name, banner.units)
-	end
-
-	local function refreshBanner()
-		local banner = currentBanner()
-		if not banner then
-			bannerLabel:SetText(
-				if world.isLobby() then "No banner found" else "The banner is only shown in the lobby"
-			)
-			return
-		end
-		markSeen()
-		local want = wantedSet()
-		local lines = {}
-		for _, id in banner.units do
-			table.insert(
-				lines,
-				(if want[id] then "* " else "  ")
-					.. world.unitName(id)
-					.. " ("
-					.. tostring(world.unitRarity(id) or "?")
-					.. ")"
-			)
-		end
-		local rotation = rotations[rotationOf(banner)]
-		table.insert(
-			lines,
-			string.format(
-				"%d %s a summon, changes every hour%s",
-				banner.price,
-				banner.currency,
-				if rotation
-					then string.format(
-						"\nThis rotation: %d summoned%s",
-						rotation.done,
-						if rotation.finished then ", done" else ""
-					)
-					else ""
-			)
-		)
-		bannerLabel:SetText(table.concat(lines, "\n"))
-	end
-
-	local function finish(banner: world.Banner, why: string)
-		local key = rotationOf(banner)
-		local rotation = rotations[key] or { done = 0 }
-		rotation.finished = true
-		rotations[key] = rotation
-		saveRotations()
-		statusLabel:SetText("Done with this banner: " .. why)
-	end
-
-	local function off(): boolean
-		return not run.toggles.enabled.Value or not world.isLobby()
-	end
-
-	local function summonLoop()
-		while not off() do
-			local banner = currentBanner()
-			if not banner then
-				statusLabel:SetText("No banner found")
-				await.seconds(REFRESH, { abort = off })
-				continue
-			end
-			local want = wantedSet()
-			local onBanner = rules.wantedOn(banner.units, want)
-			local key = rotationOf(banner)
-			local rotation = rotations[key] or { done = 0 }
-			if run.toggles.onlyWanted.Value and #onBanner == 0 then
-				statusLabel:SetText("Waiting for a wanted unit on the banner")
-				await.seconds(REFRESH, { abort = off })
-				continue
-			end
-			if rotation.finished then
-				statusLabel:SetText("This rotation is done; waiting for the next banner")
-				await.seconds(REFRESH, { abort = off })
-				continue
-			end
-			local currencies = world.currencies()
-			local have = currencies and tonumber(currencies[banner.currency]) or 0
-			local amount, why = rules.nextSummon({
-				have = have,
-				price = banner.price,
-				batch = if run.options.batch.Value == "1" then 1 else banner.max,
-				reserve = run.options.reserve.Value,
-				done = rotation.done,
-				cap = run.options.cap.Value,
-			})
-			if amount < 1 then
-				finish(banner, tostring(why) .. " (" .. math.floor(have) .. " " .. banner.currency .. ")")
-				continue
-			end
-			statusLabel:SetText(string.format("Summoning %d (%d %s)", amount, math.floor(have), banner.currency))
-			local pulled, problem = world.summon(banner.name, amount)
-			if not pulled then
-				statusLabel:SetText("The game refused: " .. tostring(problem))
-				deps.notify("Summon", tostring(problem))
-				finish(banner, tostring(problem))
-				continue
-			end
-			rotation.done += #pulled
-			rotations[key] = rotation
-			saveRotations()
-			local hits = {}
-			for _, id in pulled do
-				if want[id] then
-					table.insert(hits, world.unitName(id))
-				end
-			end
-			if #hits > 0 then
-				local text = "Pulled " .. table.concat(hits, ", ")
-				deps.notify("Summon hit", text)
-				if deps.alert then
-					local names = {}
-					for _, id in pulled do
-						table.insert(names, world.unitName(id))
-					end
-					deps.alert("Summon hit", { text, "All: " .. table.concat(names, ", ") })
-				end
-				if run.toggles.stopOnHit.Value then
-					finish(banner, text)
-					continue
-				end
-			end
-			refreshBanner()
-			await.seconds(SUMMON_GAP, { abort = off })
-		end
-	end
-
-	local function start()
-		if run.toggles.enabled.Value and world.isLobby() then
-			deps.jobs:run(JOB, summonLoop)
-		end
-	end
-
-	run.toggles.enabled:OnChanged(function()
-		if run.toggles.enabled.Value then
-			start()
-		else
-			deps.jobs:cancel(JOB)
-			statusLabel:SetText("Idle")
-		end
-	end)
-	wanted.options.units:OnChanged(refreshBanner)
-	run.options.banner:OnChanged(refreshBanner)
-
-	local refresher = task.spawn(function()
-		while true do
-			pcall(refreshBanner)
-			task.wait(REFRESH)
-		end
-	end)
-	deps.ready(start)
-
-	return {
-		busy = function(): boolean
-			if not run.toggles.enabled.Value or not world.isLobby() then
-				return false
-			end
-			-- holds the lobby while there is a rotation to summon on
-			local banner = currentBanner()
-			if not banner then
-				return false
-			end
-			local rotation = rotations[rotationOf(banner)]
-			if rotation and rotation.finished then
-				return false
-			end
-			return not run.toggles.onlyWanted.Value or #rules.wantedOn(banner.units, wantedSet()) > 0
-		end,
-		wantsLobby = function(): boolean
-			if not wanted.toggles.lobby.Value or next(wantedSet()) == nil then
-				return false
-			end
-			local banner = currentBanner()
-			if not banner then
-				-- in a match: go and look once the hour has turned since the banner was last seen
-				local seen = seenHour()
-				return seen == nil or seen < hourNow()
-			end
-			if #rules.wantedOn(banner.units, wantedSet()) == 0 then
-				return false
-			end
-			local rotation = rotations[rotationOf(banner)]
-			return not (rotation and rotation.finished)
-		end,
-		destroy = function()
-			deps.jobs:cancel(JOB)
-			if coroutine.status(refresher) ~= "dead" then
-				pcall(task.cancel, refresher)
-			end
-		end,
-	}
-end
-
-return summon
 end
 
 __bundleModules["games/animecrossover/macro/panel"] = function()
@@ -12443,16 +12276,15 @@ local RETRY = 8
 local ROOM_WAIT = 4
 local TELEPORT_WAIT = 25
 
-local MODES = {
-	"Story progression",
-	"Story stage",
-	"Raid",
-	"Elemental Caverns",
-	"Challenge Rift",
-	"Daily Challenge",
-	"Weekly Challenge",
-	"Chaos Boss",
-	"Infinity Leaderboard",
+-- every difficulty any mode has, in order (story: Normal..Nightmare, raids: ..Hell, caverns: Normal/Hard/Nightmare)
+local DIFFICULTIES = { "Normal", "Hard", "Extreme", "Nightmare", "Hell" }
+
+-- an entry of the Join list and the mode it starts
+type Target = {
+	mode: string,
+	stage: world.Stage?,
+	raid: string?,
+	element: string?,
 }
 
 -- the level each mode needs (PlayerLevelRequirements), checked before trying
@@ -12468,9 +12300,10 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 	local join, status = boxes.join, boxes.status
 	local inLobby = world.isLobby()
 
+	-- one Join list: story progression, then every target the game has. its entry says the mode
 	local stages = if inLobby then world.storyStages() else {}
-	local labels: { string } = {}
-	local byLabel: { [string]: world.Stage } = {}
+	local labels: { string } = { "Story progression" }
+	local targets: { [string]: Target } = { ["Story progression"] = { mode = "Story progression" } }
 	for _, stage in stages do
 		local label = string.format(
 			"%s %s: %s",
@@ -12479,82 +12312,59 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 			stage.name
 		)
 		table.insert(labels, label)
-		byLabel[label] = stage
+		targets[label] = { mode = "Story stage", stage = stage }
+	end
+	for _, raid in if inLobby then world.raids() else {} do
+		local label = "Raid: " .. raid.name
+		table.insert(labels, label)
+		targets[label] = { mode = "Raid", raid = raid.id }
+	end
+	for _, element in if inLobby then world.cavernElements() else {} do
+		local label = "Elemental Cavern: " .. element
+		table.insert(labels, label)
+		targets[label] = { mode = "Elemental Caverns", element = element }
+	end
+	for _, mode in { "Challenge Rift", "Daily Challenge", "Weekly Challenge", "Chaos Boss", "Infinity Leaderboard" } do
+		table.insert(labels, mode)
+		targets[mode] = { mode = mode }
 	end
 	local difficulties = world.difficulties()
-
-	local raidLabels: { string } = {}
-	local raidByLabel: { [string]: string } = {}
-	for _, raid in if inLobby then world.raids() else {} do
-		local label = raid.name .. " (" .. raid.id .. ")"
-		table.insert(raidLabels, label)
-		raidByLabel[label] = raid.id
-	end
 
 	join:toggle("enabled", {
 		Text = "Auto join",
 		Default = false,
 		Tooltip = "Joins from the lobby a few seconds after it loads. Turn it off to stay in the lobby",
 	})
-	join:dropdown("mode", {
+	join:dropdown("target", {
 		Text = "Join",
-		Values = MODES,
+		Values = labels,
 		Default = "Story progression",
 		Tooltip = "Story progression plays the first stage you have not cleared, Normal everywhere first",
 	})
-	join:dropdown("upTo", {
-		Text = "Story: clear up to",
-		Values = difficulties,
-		Default = "Normal",
-		Tooltip = "Story progression: the highest difficulty to clear every stage on",
-	})
-	join:dropdown("stage", {
-		Text = "Story stage",
-		Values = labels,
-		Default = labels[1],
-		AllowNull = true,
-		Tooltip = "Story stage: the stage to join every time, infinite stages included",
-	})
 	join:dropdown("difficulty", {
-		Text = "Story difficulty",
-		Values = difficulties,
+		Text = "Difficulty",
+		Values = DIFFICULTIES,
 		Default = "Normal",
-		Tooltip = "Story stage: its difficulty. Locked ones are refused by the game",
-	})
-	join:dropdown("raid", {
-		Text = "Raid",
-		Values = raidLabels,
-		Default = raidLabels[1],
-		AllowNull = true,
-		Tooltip = "Raid: which raid. Raids need level 20 and only run while the game has them open",
-	})
-	join:dropdown("raidDifficulty", {
-		Text = "Raid difficulty",
-		Values = if inLobby then world.raidDifficulties() else { "Normal" },
-		Default = "Normal",
-	})
-	local elements = if inLobby then world.cavernElements() else {}
-	join:dropdown("element", {
-		Text = "Cavern element",
-		Values = elements,
-		Default = elements[1],
-		AllowNull = true,
-		Tooltip = "Elemental Caverns: the element. Needs level 10",
-	})
-	join:dropdown("cavernDifficulty", {
-		Text = "Cavern difficulty",
-		Values = if inLobby then world.cavernDifficulties() else { "Normal" },
-		Default = "Normal",
-	})
-	join:slider("riftFloor", {
-		Text = "Rift floor (0 = highest reached)",
-		Default = 0,
-		Min = 0,
-		Max = 100,
-		Rounding = 0,
-		Tooltip = "Challenge Rift: the floor to enter. 0 plays the highest floor you have reached",
+		Tooltip = "Story progression: the highest to clear. Other modes: the one to play, or the nearest they have",
 	})
 	local statusLabel = status:label(if inLobby then "Idle" else "In a match", true)
+
+	-- the difficulty a mode plays: the pick when the mode has it, else the hardest it has below the pick
+	local function difficultyFor(available: { string }): string
+		local wanted = join.options.difficulty.Value or "Normal"
+		if table.find(available, wanted) then
+			return wanted
+		end
+		local rank = table.find(DIFFICULTIES, wanted) or 1
+		local best = available[1] or "Normal"
+		for _, name in available do
+			local at = table.find(DIFFICULTIES, name)
+			if at and at <= rank then
+				best = name
+			end
+		end
+		return best
+	end
 
 	local function off(): boolean
 		return not join.toggles.enabled.Value or not world.isLobby()
@@ -12625,28 +12435,25 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 		end, stage.name .. " (" .. stage.id .. ") on " .. difficulty)
 	end
 
-	local function chooseStory(): (world.Stage?, string?, string?)
-		if join.options.mode.Value == "Story stage" then
-			local stage = byLabel[join.options.stage.Value or ""]
-			if not stage then
-				return nil, nil, "pick a story stage"
-			end
-			return stage, join.options.difficulty.Value or "Normal", nil
+	local function chooseStory(target: Target): (world.Stage?, string?, string?)
+		if target.stage then
+			return target.stage, difficultyFor(difficulties), nil
 		end
 		local cleared = world.storyCleared()
 		if not cleared then
 			return nil, nil, "could not read your clears"
 		end
-		local picked, difficulty =
-			rules.nextStory(stages :: any, cleared, difficulties, join.options.upTo.Value or "Normal")
+		local upTo = difficultyFor(difficulties)
+		local picked, difficulty = rules.nextStory(stages :: any, cleared, difficulties, upTo)
 		if not picked then
-			return nil, nil, "every stage is cleared up to " .. tostring(join.options.upTo.Value)
+			return nil, nil, "every stage is cleared up to " .. upTo
 		end
 		return picked :: any, difficulty, nil
 	end
 
 	-- one attempt at the picked mode; false and why when it did not go
-	local function attempt(mode: string): (boolean, string?)
+	local function attempt(target: Target): (boolean, string?)
+		local mode = target.mode
 		local gate = GATE[mode]
 		local need = gate and world.LEVEL_GATES[gate]
 		local level = world.playerLevel()
@@ -12655,31 +12462,25 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 		end
 
 		if mode == "Story progression" or mode == "Story stage" then
-			local stage, difficulty, why = chooseStory()
+			local stage, difficulty, why = chooseStory(target)
 			if not stage then
 				return false, why
 			end
 			statusLabel:SetText("Joining " .. stage.name .. " (" .. stage.id .. ") on " .. tostring(difficulty))
 			return joinStory(stage, difficulty :: string)
 		elseif mode == "Raid" then
-			local raidId = raidByLabel[join.options.raid.Value or ""]
-			if not raidId then
-				return false, "pick a raid"
-			end
+			local raidId = target.raid :: string
 			if not world.raidOpen() then
 				return false, "raids are closed right now"
 			end
-			local difficulty = join.options.raidDifficulty.Value or "Normal"
+			local difficulty = difficultyFor(world.raidDifficulties())
 			statusLabel:SetText("Joining raid " .. raidId .. " on " .. difficulty)
 			return roomJoin("TeleportRoomRaid", "Raid", function()
 				world.selectRaid(raidId, difficulty)
 			end, statusIs(2), "raid " .. raidId .. " on " .. difficulty)
 		elseif mode == "Elemental Caverns" then
-			local element = join.options.element.Value
-			if type(element) ~= "string" then
-				return false, "pick an element"
-			end
-			local difficulty = join.options.cavernDifficulty.Value or "Normal"
+			local element = target.element :: string
+			local difficulty = difficultyFor(world.cavernDifficulties())
 			statusLabel:SetText("Joining the " .. element .. " cavern on " .. difficulty)
 			return roomJoin("TeleportRoomEleCaverns", "EleCaverns", function()
 				world.selectCavern(element, difficulty)
@@ -12687,8 +12488,7 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 		elseif mode == "Challenge Rift" then
 			local state = world.riftState()
 			local reached = tonumber(state and state.ReachedFloor) or 1
-			local wanted = math.floor(join.options.riftFloor.Value)
-			local floor = if wanted > 0 then math.min(wanted, reached) else reached
+			local floor = reached
 			statusLabel:SetText("Entering rift floor " .. floor)
 			world.enterRift(floor)
 			if waitForTeleport() then
@@ -12745,7 +12545,8 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 					statusLabel:SetText("Waiting for auto summon to finish")
 					await.seconds(2, { abort = off })
 				else
-					local ok, problem = attempt(join.options.mode.Value or "Story progression")
+					local target = targets[join.options.target.Value or ""] or targets["Story progression"]
+					local ok, problem = attempt(target)
 					if not ok then
 						statusLabel:SetText("Retrying: " .. tostring(problem))
 						await.seconds(RETRY, { abort = off })
@@ -12806,41 +12607,26 @@ local END_JOB = "animecrossover/run/end"
 -- seconds between end votes, so a vote the server ignored is sent again
 local END_RETRY = 6
 local TICK = 0.5
+-- fixed timings that used to be sliders: a few seconds to place before wave 1, a second before a skip vote, and a
+-- moment on the results screen before the end vote
+local START_DELAY = 2
+local SKIP_DELAY = 1
+local END_DELAY = 2
+local OFF = "Do nothing"
 
-function automation.build(boxes: { start: any, waves: any, finish: any }, deps: Deps): { destroy: () -> () }
-	local start, waves, finish = boxes.start, boxes.waves, boxes.finish
+function automation.build(boxes: { start: any }, deps: Deps): { destroy: () -> () }
+	local start = boxes.start
+	local finish = start
 	local currentMatch = deps.match
 
 	start:toggle("autoStart", { Text = "Auto start", Default = false, Tooltip = "Readies wave 1 by itself" })
-	start:slider("startDelay", {
-		Text = "Start after",
-		Default = 3,
-		Min = 0,
-		Max = 30,
-		Rounding = 0,
-		Suffix = "s",
-		Tooltip = "Seconds after the match loads, so a macro or you can place first",
-	})
-
-	waves:toggle("skip", { Text = "Auto skip waves", Default = false })
-	waves:slider("skipDelay", { Text = "Skip after", Default = 2, Min = 0, Max = 20, Rounding = 0, Suffix = "s" })
-	waves:slider("skipUntil", {
-		Text = "Stop skipping at wave",
-		Default = 0,
-		Min = 0,
-		Max = 100,
-		Rounding = 0,
-		Tooltip = "0 skips every wave",
-	})
-
-	finish:toggle("enabled", { Text = "Act when the run ends", Default = false })
-	finish:dropdown("action", {
-		Text = "Then",
-		Values = rules.END_ACTIONS,
-		Default = "Next stage",
+	start:toggle("skip", { Text = "Auto skip waves", Default = false })
+	start:dropdown("endAction", {
+		Text = "When a run ends",
+		Values = { OFF, table.unpack(rules.END_ACTIONS) },
+		Default = OFF,
 		Tooltip = "Next stage replays a stage you lost. The lobby lets Auto join pick the next one",
 	})
-	finish:slider("endDelay", { Text = "After", Default = 3, Min = 1, Max = 30, Rounding = 0, Suffix = "s" })
 	local finishLabel = finish:label("", true)
 
 	local connections: { () -> () } = {}
@@ -12848,13 +12634,15 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 
 	local function runEnd(result: match.Result)
 		local forLobby = deps.wantsLobby ~= nil and deps.wantsLobby()
-		if not finish.toggles.enabled.Value and not forLobby then
+		local action = start.options.endAction.Value
+		local acting = type(action) == "string" and action ~= OFF
+		if not acting and not forLobby then
 			return
 		end
 		local choice = if forLobby
 			then "backToLobby"
 			else rules.endChoice({
-				action = finish.options.action.Value or "Next stage",
+				action = action :: string,
 				won = result.won,
 				hasNext = result.hasNext,
 			})
@@ -12870,9 +12658,9 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 					.. choice
 					.. (if forLobby then " (a wanted unit is on the banner)" else "")
 			)
-			await.seconds(finish.options.endDelay.Value)
+			await.seconds(END_DELAY)
 			-- sent again until the run resets or the teleport takes us
-			while (finish.toggles.enabled.Value or forLobby) and matchNow:runId() == runId do
+			while (start.options.endAction.Value ~= OFF or forLobby) and matchNow:runId() == runId do
 				world.endVote(choice)
 				await.seconds(END_RETRY)
 			end
@@ -12888,7 +12676,7 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 		if start.toggles.autoStart.Value and wave == 0 and world.voteOpen() and not deps.jobs:busy(START_JOB) then
 			local runId = matchNow:runId()
 			deps.jobs:run(START_JOB, function()
-				await.seconds(start.options.startDelay.Value, {
+				await.seconds(START_DELAY, {
 					abort = function()
 						return not start.toggles.autoStart.Value
 					end,
@@ -12903,15 +12691,14 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 			end)
 		end
 		if
-			waves.toggles.skip.Value
+			start.toggles.skip.Value
 			and wave >= 1
 			and world.voteOpen()
 			and matchNow:result() == nil
-			and rules.shouldSkip(wave, waves.options.skipUntil.Value)
 			and not deps.jobs:busy(SKIP_JOB)
 		then
 			deps.jobs:run(SKIP_JOB, function()
-				await.seconds(waves.options.skipDelay.Value)
+				await.seconds(SKIP_DELAY)
 				if world.wave() == wave and world.voteOpen() then
 					world.startNextWave()
 				end
@@ -12955,7 +12742,8 @@ end
 
 __bundleModules["games/animecrossover/autoplay/engine"] = function()
 --!strict
--- the Autoplay tab: places the units in your hotbar around the enemy path and upgrades them, with no macro. each
+-- the Autoplay tab (trimmed 2026-11-28: one point, spread and distance for every slot; spots that worked are always
+-- reused, the most path in range always picked, placing always comes before upgrading): places the units in your hotbar around the enemy path and upgrades them, with no macro. each
 -- hotbar slot has its own settings: how many, from which wave, where along the path (0% spawn .. 100% base), how
 -- far off the path, priority, which upgrade path and how far. adapted from the Anime Adventures autoplay engine
 --
@@ -13036,28 +12824,6 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		Default = false,
 		Tooltip = "Places and upgrades your hotbar units on its own. Stands down while a macro plays",
 	})
-	main:toggle("upgrade", { Text = "Upgrade units", Default = true })
-	main:toggle("placeAllFirst", {
-		Text = "Place everything before upgrading",
-		Default = true,
-		Tooltip = "Coins go to placements until every slot has its units, then to upgrades",
-	})
-	main:toggle("coverage", {
-		Text = "Place where the most path is in range",
-		Default = true,
-		Tooltip = "Picks the spot whose range covers the most path (bends, loops). Along the path then only breaks "
-			.. "ties. Off: places at the slot's Along the path point",
-	})
-	main:toggle("learn", {
-		Text = "Reuse spots that worked",
-		Default = true,
-		Tooltip = "Per stage and slot. The next run places where this one succeeded",
-	})
-	main:toggle("shared", {
-		Text = "One placement point for every slot",
-		Default = true,
-		Tooltip = "On: every slot uses the point and distance below. Off: each slot card's own Along the path",
-	})
 	main:slider("point", {
 		Text = "Placement point",
 		Default = 40,
@@ -13089,14 +12855,6 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		Default = true,
 		Tooltip = "Draws the point (white), the spread (blue) and the next unit's spot (green) on the map",
 	})
-	main:button("Forget learned spots for this stage", function()
-		local stageId = world.bindingKey()
-		local store = sottoro.files.detect()
-		if store and stageId then
-			store.delete(deps.folder .. "/autoplay/" .. stageId .. ".json")
-			deps.notify("Autoplay", "Forgot the spots for " .. stageId)
-		end
-	end, nil, true)
 	local statusLabel = status:label(if currentMatch then "Off" else "Works inside a match", true)
 
 	local slotBoxes: { any } = {}
@@ -13110,24 +12868,6 @@ function engine.build(deps: Deps): { destroy: () -> () }
 			Max = 10,
 			Rounding = 0,
 			Tooltip = "The game's own cap for the unit (Placements) still applies",
-		})
-		box:slider("placeWave", { Text = "Place from wave", Default = 0, Min = 0, Max = 100, Rounding = 0 })
-		box:slider("pathPercent", {
-			Text = "Along the path",
-			Default = 40,
-			Min = 0,
-			Max = 100,
-			Rounding = 0,
-			Suffix = "%",
-			Tooltip = "0 is where enemies spawn, 100 is your base",
-		})
-		box:slider("distance", {
-			Text = "Distance from path",
-			Default = 3,
-			Min = 1,
-			Max = 20,
-			Rounding = 0,
-			Suffix = " studs",
 		})
 		box:slider("priority", {
 			Text = "Priority",
@@ -13146,7 +12886,6 @@ function engine.build(deps: Deps): { destroy: () -> () }
 			Rounding = 0,
 			Tooltip = "The highest upgrade per path. 0 never upgrades this slot",
 		})
-		box:slider("upgradeWave", { Text = "Upgrade from wave", Default = 0, Min = 0, Max = 100, Rounding = 0 })
 		slotBoxes[index] = box
 	end
 
@@ -13212,10 +12951,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 	-- the point, spread and distance a slot places by
 	local function placementOf(settings: any): (number, number, number)
 		local spread = main.options.spread.Value / 100
-		if main.toggles.shared.Value or not settings then
-			return main.options.point.Value / 100, spread, main.options.distance.Value
-		end
-		return settings.options.pathPercent.Value / 100, spread, settings.options.distance.Value
+		return main.options.point.Value / 100, spread, main.options.distance.Value
 	end
 
 	local function inWindow(samples: { plan.Sample }, pos: plan.Point, centre: number, spread: number): boolean
@@ -13286,7 +13022,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		local step = math.max(MIN_WINDOW_STEP, spread / 8)
 		local reach = if spread > 0 then ANCHOR_REACH else SEARCH_REACH
 		for _, samples in pathsByLoad(paths) do
-			if main.toggles.learn.Value then
+			do
 				for _, pos in learned[slot.key] or {} do
 					if inWindow(samples, pos, centre, spread) then
 						local ground = usable(pos)
@@ -13296,7 +13032,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 					end
 				end
 			end
-			if main.toggles.coverage.Value and range > 0 then
+			if range > 0 then
 				local key = table.concat({ tostring(samples), range, distance, centre }, ":")
 				local spots = coverageCache[key]
 				if not spots then
@@ -13356,7 +13092,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		local waitingOn: string? = nil
 		for _, slot in slots do
 			local settings = config(slot.key)
-			if settings and settings.toggles.on.Value and wave >= settings.options.placeWave.Value then
+			if settings and settings.toggles.on.Value then
 				-- the game's cap is what is placed plus what Placements still allows
 				local cap = settings.options.count.Value
 				if slot.cap > 0 then
@@ -13369,9 +13105,8 @@ function engine.build(deps: Deps): { destroy: () -> () }
 					if world.money() < cost then
 						waitingOn = waitingOn
 							or (name .. ": coins " .. math.floor(world.money()) .. " / " .. math.ceil(cost))
-						if main.toggles.placeAllFirst.Value then
-							return false, waitingOn, true
-						end
+						-- every slot gets its units before coins go to upgrades
+						return false, waitingOn, true
 					else
 						local ground = findSpot(slot, settings, paths)
 						if not ground then
@@ -13416,7 +13151,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		for _, model in world.myUnits() do
 			if world.alive(model) and (upgradeRefusedUntil[model] or 0) <= now then
 				local settings = config(tostring(world.unitValue(model, "SlotNumber") or ""))
-				if settings and wave >= settings.options.upgradeWave.Value then
+				if settings then
 					local cap = settings.options.upgradeCap.Value
 					for _, path in pathOrder(settings.options.path.Value) do
 						local cost = world.upgradeCost(model, path)
@@ -13502,7 +13237,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 				else
 					note = "no enemy path found on this map"
 				end
-				if not acted and not saving and main.toggles.upgrade.Value then
+				if not acted and not saving then
 					local upgraded, upgradeNote = tryUpgrade()
 					acted = upgraded
 					note = upgradeNote or note
