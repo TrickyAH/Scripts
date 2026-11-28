@@ -6328,6 +6328,8 @@ end
 
 -- Shared helpers for scripts.
 Library.setText = setText
+-- redraws every control from Library.toggles / Library.settings, for values a script changed itself
+Library.repaint = repaintAll
 Library.setBar = setBar
 Library.setColor = setColor
 Library.fadeColor = fadeColor
@@ -8335,7 +8337,7 @@ function sottoro.init(spec: any): any
 				nil,
 				{ input = true }
 			)
-			local control = setmetatable({}, {
+			local control: any = setmetatable({}, {
 				__index = function(_, field)
 					if field == "Value" then
 						return (tonumber(Library.settings[full]) or info.Default or info.Min) / scale
@@ -8343,6 +8345,11 @@ function sottoro.init(spec: any): any
 					return nil
 				end,
 			})
+			function control:SetValue(value: number)
+				local scaled = math.floor((tonumber(value) or info.Min) * scale + 0.5)
+				Library.settings[full] = math.clamp(scaled, math.floor(info.Min * scale + 0.5), math.floor(info.Max * scale + 0.5))
+				protected("slider " .. full, Library.repaint)
+			end
 			box.options[key] = control
 			return control
 		end
@@ -13122,6 +13129,9 @@ local services = sottoro.services
 
 local engine = {}
 
+-- one hotbar slot's autoplay settings
+type SlotSettings = { on: boolean, count: number, priority: number, path: string, upgradeCap: number }
+
 type Deps = {
 	ui: any,
 	jobs: any,
@@ -13223,42 +13233,164 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		} :: any
 	end
 
-	local slotBoxes: { any } = {}
-	for index, slot in SLOTS do
-		local box = ui:groupbox("Autoplay", if index % 2 == 1 then "right" else "left", "Slot " .. slot, "box")
-		box:toggle("on", { Text = "Use slot " .. slot, Default = true })
-		box:slider("count", {
-			Text = "Place up to",
-			Default = 4,
-			Min = 0,
-			Max = 10,
-			Rounding = 0,
-			Tooltip = "The game's own cap for the unit (Placements) still applies",
-		})
-		box:slider("priority", {
-			Text = "Priority",
-			Default = index,
-			Min = 1,
-			Max = 7,
-			Rounding = 0,
-			Tooltip = "Lower places and upgrades first",
-		})
-		box:dropdown("path", { Text = "Upgrade path", Values = UPGRADE_PATHS, Default = UPGRADE_PATHS[1] })
-		box:slider("upgradeCap", {
-			Text = "Upgrade up to",
-			Default = 15,
-			Min = 0,
-			Max = 15,
-			Rounding = 0,
-			Tooltip = "The highest upgrade per path. 0 never upgrades this slot",
-		})
-		slotBoxes[index] = box
+	-- one Units card instead of a card per slot: pick a slot, and the controls below edit that slot's settings. each
+	-- slot's settings are kept in <folder>/autoplay/slots.json; a slot nobody touched is used with these defaults
+	local function defaults(slotKey: string): SlotSettings
+		return {
+			on = true,
+			count = 10,
+			priority = tonumber(slotKey) or 7,
+			path = UPGRADE_PATHS[1],
+			upgradeCap = 15,
+		}
+	end
+	local slotsPath = deps.folder .. "/autoplay/slots.json"
+	local slotStore = sottoro.files.detect()
+	local slotSettings: { [string]: SlotSettings } = {}
+	do
+		local text = slotStore and slotStore.read(slotsPath)
+		local ok, value = pcall(function()
+			return if text then json():JSONDecode(text) else nil
+		end)
+		if ok and type(value) == "table" then
+			for key, entry in value do
+				if type(entry) == "table" then
+					local base = defaults(tostring(key))
+					for field, fallback in base do
+						if type(entry[field]) ~= type(fallback) then
+							entry[field] = fallback
+						end
+					end
+					slotSettings[tostring(key)] = entry
+				end
+			end
+		end
+	end
+	local function saveSlots()
+		if slotStore then
+			slotStore.write(slotsPath, json():JSONEncode(slotSettings))
+		end
+	end
+	local function settingsOf(slotKey: string): SlotSettings
+		local entry = slotSettings[slotKey]
+		if not entry then
+			entry = defaults(slotKey)
+			slotSettings[slotKey] = entry
+		end
+		return entry
 	end
 
+	-- the shape the rest of the engine reads (settings.toggles.on.Value, settings.options.count.Value ...)
 	local function config(slotKey: string): any?
-		local index = table.find(SLOTS, slotKey)
-		return index and slotBoxes[index]
+		if not table.find(SLOTS, slotKey) then
+			return nil
+		end
+		local entry = settingsOf(slotKey)
+		return {
+			toggles = { on = { Value = entry.on } },
+			options = {
+				count = { Value = entry.count },
+				priority = { Value = entry.priority },
+				path = { Value = entry.path },
+				upgradeCap = { Value = entry.upgradeCap },
+			},
+		}
 	end
+
+	local units = ui:groupbox("Autoplay", "right", "Units", "box")
+	local function slotLabels(): { string }
+		local names: { [string]: string } = {}
+		for _, slot in world.slots() do
+			names[slot.key] = world.unitName(slot.unitId)
+		end
+		local out = {}
+		for _, key in SLOTS do
+			table.insert(out, "Slot " .. key .. (if names[key] then ": " .. names[key] else " (empty)"))
+		end
+		return out
+	end
+	local function pickedSlot(): string
+		return string.match(tostring(units.options.slot.Value or ""), "^Slot (%d)") or "1"
+	end
+	units:dropdown("slot", { Text = "Slot", Values = slotLabels(), Default = slotLabels()[1], ignore = true })
+	units:toggle("on", { Text = "Use this slot", Default = true, ignore = true })
+	units:slider("count", {
+		Text = "Place up to",
+		Default = 10,
+		Min = 0,
+		Max = 10,
+		Rounding = 0,
+		Tooltip = "The game's own cap for the unit still applies",
+	})
+	units:slider("priority", {
+		Text = "Priority",
+		Default = 1,
+		Min = 1,
+		Max = 7,
+		Rounding = 0,
+		Tooltip = "Lower places and upgrades first",
+	})
+	units:dropdown("path", { Text = "Upgrade path", Values = UPGRADE_PATHS, Default = UPGRADE_PATHS[1], ignore = true })
+	units:slider("upgradeCap", {
+		Text = "Upgrade up to",
+		Default = 15,
+		Min = 0,
+		Max = 15,
+		Rounding = 0,
+		Tooltip = "The highest upgrade per path. 0 never upgrades this slot",
+	})
+
+	-- the controls show the picked slot; a change goes into that slot's settings. sliders are polled, the rest
+	-- report changes
+	local showing = false
+	-- the slot the controls show right now; only it takes their values
+	local shownSlot: string? = nil
+	local function showSlot()
+		showing = true
+		shownSlot = pickedSlot()
+		local entry = settingsOf(shownSlot :: string)
+		units.toggles.on:SetValue(entry.on)
+		units.options.path:SetValue(entry.path)
+		if units.options.count.SetValue then
+			units.options.count:SetValue(entry.count)
+			units.options.priority:SetValue(entry.priority)
+			units.options.upgradeCap:SetValue(entry.upgradeCap)
+		end
+		showing = false
+	end
+	local function takeControls()
+		if showing or shownSlot ~= pickedSlot() then
+			return
+		end
+		local entry = settingsOf(shownSlot :: string)
+		local changed = false
+		local function take(field: string, value: any)
+			if value ~= nil and entry[field] ~= value then
+				(entry :: any)[field] = value
+				changed = true
+			end
+		end
+		take("on", units.toggles.on.Value)
+		take("count", math.floor(tonumber(units.options.count.Value) or entry.count))
+		take("priority", math.floor(tonumber(units.options.priority.Value) or entry.priority))
+		take("path", units.options.path.Value)
+		take("upgradeCap", math.floor(tonumber(units.options.upgradeCap.Value) or entry.upgradeCap))
+		if changed then
+			saveSlots()
+		end
+	end
+	units.options.slot:OnChanged(showSlot)
+	units.toggles.on:OnChanged(takeControls)
+	units.options.path:OnChanged(takeControls)
+	-- sliders: read every half second, so a drag lands in the slot it was made on
+	local slotWatch = task.spawn(function()
+		task.wait(1)
+		showSlot()
+		while true do
+			task.wait(0.5)
+			pcall(takeControls)
+		end
+	end)
 
 	-- learned spots ----------------------------------------------------------------------------------------------
 
@@ -13724,6 +13856,9 @@ function engine.build(deps: Deps): { destroy: () -> () }
 
 	return {
 		destroy = function()
+			if coroutine.status(slotWatch) ~= "dead" then
+				pcall(task.cancel, slotWatch)
+			end
 			deps.jobs:cancel(JOB)
 			if previewLoop and coroutine.status(previewLoop) ~= "dead" then
 				pcall(task.cancel, previewLoop)
