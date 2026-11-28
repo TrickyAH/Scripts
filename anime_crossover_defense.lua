@@ -1,0 +1,10471 @@
+-- AnimeCrossover, bundled by tools/bundle_modules.py from games/animecrossover/animecrossover.
+if shared.AnimeCrossoverHub then
+	pcall(shared.AnimeCrossoverHub.unload)
+end
+
+-- DeepVein library, bundled by tools/build.py.
+local DeepVein = (function()
+-- DeepVein window library. Game-independent: draggable tabs and cards, pop-out cards, themes and configs.
+local Library = {
+	running = false,
+	toggles = {},
+	settings = {},
+	onUnload = nil,
+}
+
+-- Classes.
+local Window = {}
+Window.__index = Window
+
+local Page = {}
+Page.__index = Page
+
+local Row = {}
+Row.__index = Row
+
+local Card = {}
+Card.__index = Card
+
+local ButtonRow = {}
+ButtonRow.__index = ButtonRow
+
+-- Constants. Sizes are the design's CSS pixels.
+local DEFAULT_SIZE = Vector2.new(976, 750)
+local MIN_WINDOW_SIZE = Vector2.new(820, 560)
+local HEADER_HEIGHT = 64
+local FOOTER_HEIGHT = 28
+local RAIL_WIDTH = 200
+local BRAND_WIDTH = 184
+local TAB_HEIGHT = 40
+local TAB_GAP = 4
+local PAGE_PADDING = 16
+local PAGE_TITLE_HEIGHT = 61
+local DOCK_NOTE_HEIGHT = 196
+local DRAG_THRESHOLD = 6
+local EDGE_SCROLL_ZONE = 56
+local EDGE_SCROLL_SPEED = 560
+local LAYOUT_SAVE_DELAY = 0.8
+local REVEAL_STAGGER = 0.04
+local POP_OFFSET = Vector2.new(28, 24)
+local DEFAULT_POP_WIDTH = 368
+local HAIR_SPACE = utf8.char(0x200A)
+
+-- Roblox draws each font smaller than CSS does at the same number, so design sizes are scaled by these.
+local FONT_FACTORS = {
+	body = 1.515,
+	medium = 1.515,
+	bold = 1.515,
+	mono = 1.32,
+	monoBold = 1.32,
+	display = 1.392,
+}
+
+-- The icon sheet: Lucide icons, white on transparent, 64 pixels each, 8 per row.
+local ICON_URL = "https://raw.githubusercontent.com/TrickyAH/Scripts/main/assets/deepvein-icons.png"
+local ICON_PATH = "DeepVein/icons.png"
+local ICON_CELL = 64
+local ICON_COLUMNS = 8
+local ICONS = {
+	["arrow-down-to-line"] = 0,
+	["arrow-up"] = 1,
+	check = 2,
+	["chevron-down"] = 3,
+	["circle-dot"] = 4,
+	circle = 5,
+	["external-link"] = 6,
+	["file-text"] = 7,
+	gem = 8,
+	gift = 9,
+	["grip-vertical"] = 10,
+	hammer = 11,
+	house = 12,
+	lock = 13,
+	minus = 14,
+	pickaxe = 15,
+	search = 16,
+	settings = 17,
+	sparkles = 18,
+	star = 19,
+	x = 20,
+}
+
+-- Each theme is named after an ore. Every other color is mixed from these.
+local THEME_ORDER = { "Obsidian", "Amethyst", "Emerald", "Ruby", "Sapphire", "Topaz", "Iron", "Quartz" }
+local THEME_SOURCES = {
+	Obsidian = { window = "101215", rail = "0B0D10", edge = "262B33", stripe = "262B33", accent = "5BD6E0", text = "ECEEF1" },
+	Amethyst = { window = "160F1F", rail = "0F0A16", edge = "2A2236", stripe = "33264A", accent = "B48CFF", text = "E6DDF2" },
+	Emerald = { window = "0D1813", rail = "08110D", edge = "1E3329", stripe = "234533", accent = "6BD38A", text = "DDF2E6" },
+	Ruby = { window = "1C0E11", rail = "13090B", edge = "36202A", stripe = "4A232B", accent = "FF6B7A", text = "F5DDE1" },
+	Sapphire = { window = "0D1220", rail = "080C16", edge = "1F2B44", stripe = "233457", accent = "5B9BFF", text = "DDE6F7" },
+	Topaz = { window = "1A140A", rail = "110D06", edge = "3A2E18", stripe = "4A3A1C", accent = "F0B649", text = "F5EBD6" },
+	Iron = { window = "14161A", rail = "0E1013", edge = "2C3038", stripe = "3A3F48", accent = "C7CDD6", text = "E4E7EC" },
+	Quartz = { window = "F3F4F6", rail = "FFFFFF", edge = "D5D8DE", stripe = "D5D8DE", accent = "2A8F99", text = "1B1E23", light = true },
+}
+
+-- The exact Obsidian colors from the design.
+local OBSIDIAN = {
+	header = "0D0F12",
+	line = "1E2229",
+	divider = "22262D",
+	card = "171A1F",
+	inset = "13161A",
+	field = "15181D",
+	deep = "0F1114",
+	chip = "22282F",
+	track = "2A2F37",
+	buttonEdge = "2E343D",
+	edgeStrong = "3A4048",
+	lift = "1B2027",
+	soft = "B4BAC4",
+	muted = "8A929D",
+	faint = "5A616C",
+	dim = "5E6873",
+	accentBg = "12262A",
+	accentNav = "14272B",
+	accentEdge = "1F4A50",
+	accentText = "BFF1F4",
+	accentDim = "23383C",
+	accentMid = "2E5A60",
+	accentAvatar = "1E3438",
+	accentInk = "062024",
+	dock = "0F1A1C",
+	ink = "0B0D10",
+}
+
+-- Looks change the corner size and transparency of the window.
+local LOOK_ORDER = { "Soft", "Sharp", "Glass" }
+local LOOKS = {
+	Soft = { radius = 1, glass = 0 },
+	Sharp = { radius = 0.35, glass = 0 },
+	Glass = { radius = 1.15, glass = 0.14 },
+}
+
+-- Properties that accept a theme token.
+local COLOR_PROPERTIES = {
+	BackgroundColor3 = true,
+	Color = true,
+	ImageColor3 = true,
+	PlaceholderColor3 = true,
+	ScrollBarImageColor3 = true,
+	TextColor3 = true,
+}
+
+-- Services.
+local userInputService = game:GetService("UserInputService")
+local tweenService = game:GetService("TweenService")
+local httpService = game:GetService("HttpService")
+local runService = game:GetService("RunService")
+local playersService = game:GetService("Players")
+local coreGui = game:GetService("CoreGui")
+local textService = game:GetService("TextService")
+
+---Build a font from a built-in family, falling back to Gotham.
+---@param enumFont Enum.Font
+---@param weight Enum.FontWeight
+---@return Font
+local function getFont(enumFont, weight)
+	local success, font = pcall(function()
+		return Font.new(Font.fromEnum(enumFont).Family, weight)
+	end)
+
+	return success and font or Font.fromEnum(Enum.Font.Gotham)
+end
+
+-- Fonts players can pick for the body text, all built into Roblox (most are Google Fonts). Titillium Web is the design's own.
+local FONT_ORDER = {
+	"Titillium",
+	"Gotham",
+	"Builder Sans",
+	"Fredoka",
+	"Luckiest Guy",
+	"Bangers",
+	"Denk One",
+	"Oswald",
+	"Josefin Sans",
+	"Michroma",
+	"Jura",
+	"Press Start",
+	"Comic Neue",
+	"Permanent Marker",
+	"Patrick Hand",
+	"Special Elite",
+	"Merriweather",
+	"Garamond",
+	"Creepster",
+	"Indie Flower",
+}
+local FONT_ENUMS = {
+	Titillium = "TitilliumWeb",
+	Gotham = "Gotham",
+	["Builder Sans"] = "BuilderSans",
+	Fredoka = "FredokaOne",
+	["Luckiest Guy"] = "LuckiestGuy",
+	Bangers = "Bangers",
+	["Denk One"] = "DenkOne",
+	Oswald = "Oswald",
+	["Josefin Sans"] = "JosefinSans",
+	Michroma = "Michroma",
+	Jura = "Jura",
+	["Press Start"] = "Arcade",
+	["Comic Neue"] = "Cartoon",
+	["Permanent Marker"] = "PermanentMarker",
+	["Patrick Hand"] = "PatrickHand",
+	["Special Elite"] = "SpecialElite",
+	Merriweather = "Merriweather",
+	Garamond = "Garamond",
+	Creepster = "Creepster",
+	["Indie Flower"] = "IndieFlower",
+}
+local FONT_SCALE_RANGE = { 80, 125 }
+local FONT_WIDTH_CLAMP = { 0.55, 1.15 }
+local FONT_APPLY_DELAY = 0.15
+local FIXED_FONT_ATTRIBUTE = "DeepVeinFixedFont"
+local FONT_SAMPLE = "The quick brown fox jumps over the lazy dog 0123456789"
+local FONT_BODY_KINDS = { body = true, medium = true, bold = true }
+
+local FONTS = {
+	body = getFont(Enum.Font.TitilliumWeb, Enum.FontWeight.Regular),
+	medium = getFont(Enum.Font.TitilliumWeb, Enum.FontWeight.SemiBold),
+	bold = getFont(Enum.Font.TitilliumWeb, Enum.FontWeight.Bold),
+	mono = getFont(Enum.Font.RobotoMono, Enum.FontWeight.Medium),
+	monoBold = getFont(Enum.Font.RobotoMono, Enum.FontWeight.SemiBold),
+	display = getFont(Enum.Font.Sarpanch, Enum.FontWeight.Bold),
+}
+
+-- The design's own size factors, before any font or text size change.
+local BASE_FACTORS = table.clone(FONT_FACTORS)
+
+-- How wide each family draws, and each text's size in the design font.
+local fontWidths = {}
+local baseTextSizes = setmetatable({}, { __mode = "k" })
+
+-- The font and size scales currently applied to the window, and the latest queued change.
+local appliedFontScale, appliedTextScale = 1, 1
+local textApplyToken = 0
+
+---Build a full theme from its source colors.
+---@param source table
+---@param exact table? exact colors that replace the mixed ones
+---@return table
+local function makeTheme(source, exact)
+	local white, black = Color3.new(1, 1, 1), Color3.new(0, 0, 0)
+	local window, rail, edge = Color3.fromHex(source.window), Color3.fromHex(source.rail), Color3.fromHex(source.edge)
+	local accent, text = Color3.fromHex(source.accent), Color3.fromHex(source.text)
+	local theme = { window = window, rail = rail, edge = edge, accent = accent, text = text, shadow = black }
+
+	if source.light then
+		theme.header = white
+		theme.line = Color3.fromHex("E3E6EA")
+		theme.divider = Color3.fromHex("E6E8EC")
+		theme.card = white
+		theme.inset = Color3.fromHex("F7F8F9")
+		theme.field = white
+		theme.deep = Color3.fromHex("EEF0F3")
+		theme.chip = white
+		theme.track = edge
+		theme.buttonEdge = Color3.fromHex("CDD1D8")
+		theme.edgeStrong = Color3.fromHex("B8BEC7")
+		theme.lift = white
+		theme.soft = Color3.fromHex("4A515B")
+		theme.muted = Color3.fromHex("6B737E")
+		theme.faint = Color3.fromHex("A2A9B3")
+		theme.dim = Color3.fromHex("9AA1AB")
+		theme.accentBg = white:Lerp(accent, 0.1)
+		theme.accentNav = white:Lerp(accent, 0.12)
+		theme.accentEdge = white:Lerp(accent, 0.35)
+		theme.accentText = accent:Lerp(black, 0.35)
+		theme.accentDim = white:Lerp(accent, 0.2)
+		theme.accentMid = white:Lerp(accent, 0.45)
+		theme.accentAvatar = white:Lerp(accent, 0.15)
+		theme.accentInk = white
+		theme.dock = white:Lerp(accent, 0.05)
+		theme.ink = white
+		theme.gold = Color3.fromHex("B07A10")
+		theme.good = Color3.fromHex("2E9E5B")
+		theme.red = Color3.fromHex("D8404F")
+		theme.dangerBg = Color3.fromHex("FDECEE")
+		theme.dangerCard = Color3.fromHex("FFF5F6")
+		theme.dangerEdge = Color3.fromHex("F0BEC4")
+		theme.dangerText = Color3.fromHex("B02838")
+		theme.dangerTitle = Color3.fromHex("8A1E2B")
+		theme.dangerSub = Color3.fromHex("B0606A")
+	else
+		theme.header = rail:Lerp(window, 0.4)
+		theme.line = window:Lerp(edge, 0.64)
+		theme.divider = window:Lerp(edge, 0.82)
+		theme.card = window:Lerp(edge, 0.32)
+		theme.inset = window:Lerp(edge, 0.14)
+		theme.field = window:Lerp(edge, 0.23)
+		theme.deep = rail:Lerp(window, 0.8)
+		theme.chip = window:Lerp(edge, 0.8):Lerp(text, 0.02)
+		theme.track = edge:Lerp(text, 0.02)
+		theme.buttonEdge = edge:Lerp(text, 0.045)
+		theme.edgeStrong = edge:Lerp(text, 0.1)
+		theme.lift = window:Lerp(edge, 0.32):Lerp(edge, 0.35)
+		theme.soft = text:Lerp(window, 0.25)
+		theme.muted = text:Lerp(window, 0.45)
+		theme.faint = text:Lerp(window, 0.66)
+		theme.dim = text:Lerp(window, 0.62)
+		theme.accentBg = window:Lerp(accent, 0.1)
+		theme.accentNav = window:Lerp(accent, 0.115)
+		theme.accentEdge = window:Lerp(accent, 0.27)
+		theme.accentText = accent:Lerp(white, 0.6)
+		theme.accentDim = window:Lerp(accent, 0.17)
+		theme.accentMid = window:Lerp(accent, 0.37)
+		theme.accentAvatar = window:Lerp(accent, 0.15)
+		theme.accentInk = accent:Lerp(black, 0.86)
+		theme.dock = window:Lerp(accent, 0.05)
+		theme.ink = rail
+		theme.gold = Color3.fromHex("F0B649")
+		theme.good = Color3.fromHex("8FE3A6")
+		theme.red = Color3.fromHex("FF6B7A")
+		theme.dangerBg = Color3.fromHex("1E1416")
+		theme.dangerCard = Color3.fromHex("1A1214")
+		theme.dangerEdge = Color3.fromHex("4A2A2E")
+		theme.dangerText = Color3.fromHex("FFB3BA")
+		theme.dangerTitle = Color3.fromHex("FFD6DA")
+		theme.dangerSub = Color3.fromHex("C99BA0")
+	end
+
+	theme.dangerSolid = Color3.fromHex("E2525F")
+	theme.dangerInk = Color3.fromHex("1A0B0D")
+
+	for token, value in pairs(exact or {}) do
+		theme[token] = Color3.fromHex(value)
+	end
+
+	return theme
+end
+
+local THEMES = {}
+
+for name, source in pairs(THEME_SOURCES) do
+	THEMES[name] = makeTheme(source, name == "Obsidian" and OBSIDIAN or nil)
+end
+
+-- Color tokens. The active theme turns these into real colors.
+local THEME = {}
+
+for token in pairs(THEMES.Obsidian) do
+	THEME[token] = token
+end
+
+-- Interface root.
+local screenGui = nil
+
+-- Built instances and window state.
+local ui = {}
+
+-- Connections cut on unload.
+local connections = {}
+
+-- Everything the appearance settings need to update.
+local themed = setmetatable({}, { __mode = "k" })
+local corners = setmetatable({}, { __mode = "k" })
+local glassy = setmetatable({}, { __mode = "k" })
+
+-- Functions that redraw a control from its value.
+local paints = {}
+
+-- Redraw functions for every row bound to a toggle key.
+local keyPaints = {}
+
+-- Functions called when a toggle changes.
+local toggleWatchers = {}
+
+-- Validation rules for saved settings, by key.
+local rules = {}
+
+-- The page each toggle key lives on.
+local toggleKeys = {}
+
+-- Rows the search box can filter.
+local searchRows = {}
+
+-- Pages by name, and in the order they were added.
+local pages = {}
+local pageList = {}
+
+-- Rail sections by name, in order.
+local sections = {}
+local sectionList = {}
+
+-- Cards by id.
+local cards = {}
+
+-- The card that owns each slot frame.
+local slotCards = setmetatable({}, { __mode = "k" })
+
+-- The press waiting to become a drag, and the drag in progress.
+local pointer = { pending = nil, drag = nil, position = Vector2.zero }
+
+-- File paths for configs and the saved layout.
+local paths = {
+	folder = "DeepVein",
+	configs = "DeepVein/configs",
+	autoload = "DeepVein/autoload.txt",
+	layout = "DeepVein/layout.json",
+}
+
+-- The open page.
+local currentPage = nil
+
+-- The layout before any saved one was applied.
+local defaultLayout = nil
+
+-- Defined further down.
+local showPage, saveLayoutSoon, captureLayout, applyLayout, popOut, dock, updateBadges, refreshSettings
+local refreshConfigList, refreshFooter
+
+---Connect a signal and cut it on unload.
+---@param signal RBXScriptSignal
+---@param callback function
+---@return RBXScriptConnection
+local function connect(signal, callback)
+	local connection = signal:Connect(callback)
+
+	connections[#connections + 1] = connection
+
+	return connection
+end
+
+---Get the active theme.
+---@return table
+local function getPalette()
+	return THEMES[Library.settings.theme] or THEMES.Obsidian
+end
+
+---Get the active look.
+---@return table
+local function getLook()
+	return LOOKS[Library.settings.look] or LOOKS.Soft
+end
+
+---Get a theme color as hex, for rich text.
+---@param token string
+---@return string
+local function hexOf(token)
+	return "#" .. getPalette()[token]:ToHex()
+end
+
+---Bind a property to a theme token.
+---@param instance Instance
+---@param property string
+---@param token string
+local function setColor(instance, property, token)
+	themed[instance] = themed[instance] or {}
+	themed[instance][property] = token
+	instance[property] = getPalette()[token]
+end
+
+---Set a fixed color that no theme changes.
+---@param instance Instance
+---@param property string
+---@param color Color3
+local function setRawColor(instance, property, color)
+	if themed[instance] then
+		themed[instance][property] = nil
+	end
+
+	instance[property] = color
+end
+
+---Play a tween and return it.
+---@param instance Instance
+---@param properties table
+---@param duration number?
+---@param easing Enum.EasingStyle?
+---@param delay number?
+---@return Tween
+local function tween(instance, properties, duration, easing, delay)
+	local info = TweenInfo.new(
+		duration or 0.18,
+		easing or Enum.EasingStyle.Quint,
+		Enum.EasingDirection.Out,
+		0,
+		false,
+		delay or 0
+	)
+	local created = tweenService:Create(instance, info, properties)
+
+	created:Play()
+
+	return created
+end
+
+---Fade a property to a theme token.
+---@param instance Instance
+---@param property string
+---@param token string
+---@param duration number?
+---@return Tween
+local function fadeColor(instance, property, token, duration)
+	themed[instance] = themed[instance] or {}
+	themed[instance][property] = token
+
+	return tween(instance, { [property] = getPalette()[token] }, duration or 0.18)
+end
+
+---Apply the active theme and look to everything.
+local function applyAppearance()
+	local palette = getPalette()
+	local look = getLook()
+
+	-- Set directly: a tween per object dropped the game to 29 FPS on every theme change.
+	for instance, properties in pairs(themed) do
+		for property, token in pairs(properties) do
+			instance[property] = palette[token]
+		end
+	end
+
+	for corner, radius in pairs(corners) do
+		corner.CornerRadius = UDim.new(0, math.floor(radius * look.radius + 0.5))
+	end
+
+	for element, transparency in pairs(glassy) do
+		element.BackgroundTransparency = math.min(transparency + look.glass, 1)
+	end
+end
+
+---Create an instance. String colors are theme tokens.
+---@param className string
+---@param properties table
+---@return Instance
+local function create(className, properties)
+	local instance = Instance.new(className)
+
+	if instance:IsA("GuiObject") then
+		instance.BorderSizePixel = 0
+	end
+
+	for property, value in pairs(properties) do
+		if property == "Parent" then
+			continue
+		end
+
+		if COLOR_PROPERTIES[property] and type(value) == "string" then
+			setColor(instance, property, value)
+		else
+			instance[property] = value
+		end
+	end
+
+	instance.Parent = properties.Parent
+
+	return instance
+end
+
+---Round an element and optionally give it an edge.
+---@param element GuiObject
+---@param radius number
+---@param edge string?
+---@param thickness number?
+---@return UIStroke?
+local function style(element, radius, edge, thickness)
+	local corner = create("UICorner", {
+		CornerRadius = UDim.new(0, math.floor(radius * getLook().radius + 0.5)),
+		Parent = element,
+	})
+
+	corners[corner] = radius
+
+	if edge then
+		return create("UIStroke", {
+			ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+			Color = edge,
+			Thickness = thickness or 1,
+			Parent = element,
+		})
+	end
+
+	return nil
+end
+
+---Make an element fully round.
+---@param element GuiObject
+local function pill(element)
+	create("UICorner", { CornerRadius = UDim.new(1, 0), Parent = element })
+end
+
+---Add padding to an element.
+---@param element GuiObject
+---@param top number
+---@param right number?
+---@param bottom number?
+---@param left number?
+---@return UIPadding
+local function pad(element, top, right, bottom, left)
+	right = right or top
+	bottom = bottom or top
+	left = left or right
+
+	return create("UIPadding", {
+		PaddingBottom = UDim.new(0, bottom),
+		PaddingLeft = UDim.new(0, left),
+		PaddingRight = UDim.new(0, right),
+		PaddingTop = UDim.new(0, top),
+		Parent = element,
+	})
+end
+
+---Add a list layout to an element.
+---@param element GuiObject
+---@param gap number
+---@param horizontal boolean?
+---@return UIListLayout
+local function list(element, gap, horizontal)
+	return create("UIListLayout", {
+		FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical,
+		Padding = UDim.new(0, gap),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		VerticalAlignment = horizontal and Enum.VerticalAlignment.Center or Enum.VerticalAlignment.Top,
+		Parent = element,
+	})
+end
+
+---Turn a design size into a Roblox text size.
+---@param kind string
+---@param size number
+---@return number
+local function textSize(kind, size)
+	return math.floor(size * FONT_FACTORS[kind] + 0.5)
+end
+
+---Spell text in capitals with a hair space between letters, like the design's letter spacing.
+---@param value string
+---@return string
+local function caps(value)
+	local characters = {}
+
+	for _, code in utf8.codes(string.upper(value)) do
+		characters[#characters + 1] = utf8.char(code)
+	end
+
+	return table.concat(characters, HAIR_SPACE)
+end
+
+---Create a text label from a design size.
+---@param parent Instance
+---@param value string
+---@param size number design font size
+---@param kind string? body, medium, bold, mono, monoBold or display
+---@param color string? a theme token
+---@param properties table?
+---@return TextLabel
+local function text(parent, value, size, kind, color, properties)
+	kind = kind or "body"
+
+	local robloxSize = textSize(kind, size)
+	local instance = create("TextLabel", {
+		BackgroundTransparency = 1,
+		FontFace = FONTS[kind],
+		Size = UDim2.new(1, 0, 0, robloxSize),
+		Text = value,
+		TextColor3 = color or THEME.text,
+		TextSize = robloxSize,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = parent,
+	})
+
+	baseTextSizes[instance] = math.floor(size * BASE_FACTORS[kind] + 0.5)
+
+	for property, propertyValue in pairs(properties or {}) do
+		if COLOR_PROPERTIES[property] and type(propertyValue) == "string" then
+			setColor(instance, property, propertyValue)
+		else
+			instance[property] = propertyValue
+		end
+	end
+
+	return instance
+end
+
+---Get the font family for a picker name.
+---@param name string
+---@return string?
+local function fontFamily(name)
+	local success, family = pcall(function()
+		return Font.fromEnum(Enum.Font[FONT_ENUMS[name]]).Family
+	end)
+
+	return success and family or nil
+end
+
+---Measure how wide a family draws a sample line, so sizes can be matched.
+---@param family string
+---@return number
+local function fontWidth(family)
+	if fontWidths[family] then
+		return fontWidths[family]
+	end
+
+	local success, bounds = pcall(function()
+		local params = Instance.new("GetTextBoundsParams")
+
+		params.Text = FONT_SAMPLE
+		params.Font = Font.new(family, Enum.FontWeight.Regular)
+		params.Size = 100
+		params.Width = 100000
+
+		return textService:GetTextBoundsAsync(params)
+	end)
+
+	fontWidths[family] = success and bounds.X > 0 and bounds.X or 1
+
+	return fontWidths[family]
+end
+
+---Apply the picked font and text size to everything in the window.
+---@note: Fonts draw at different sizes for the same TextSize, so body text is scaled to the width the design font gives.
+local function applyText()
+	local family = fontFamily(Library.settings.font) or fontFamily("Titillium")
+	local designFamily = fontFamily("Titillium") or family
+	local oldFamily = FONTS.body.Family
+	local fontScale = math.clamp(fontWidth(designFamily) / fontWidth(family), FONT_WIDTH_CLAMP[1], FONT_WIDTH_CLAMP[2])
+	local textScale = math.clamp((Library.settings.fontScale or 100) / 100, FONT_SCALE_RANGE[1] / 100, FONT_SCALE_RANGE[2] / 100)
+
+	for kind, factor in pairs(BASE_FACTORS) do
+		if FONT_BODY_KINDS[kind] then
+			FONTS[kind] = Font.new(family, FONTS[kind].Weight, FONTS[kind].Style)
+			FONT_FACTORS[kind] = factor * fontScale * textScale
+		else
+			FONT_FACTORS[kind] = factor * textScale
+		end
+	end
+
+	if screenGui then
+		for _, element in ipairs(screenGui:GetDescendants()) do
+			if element:IsA("TextLabel") or element:IsA("TextButton") or element:IsA("TextBox") then
+				local body = element.FontFace.Family == oldFamily and not element:GetAttribute(FIXED_FONT_ATTRIBUTE)
+				local applied = body and appliedFontScale * appliedTextScale or appliedTextScale
+				local base = baseTextSizes[element] or element.TextSize / applied
+
+				baseTextSizes[element] = base
+
+				if body then
+					element.FontFace = Font.new(family, element.FontFace.Weight, element.FontFace.Style)
+				end
+
+				element.TextSize = math.max(1, math.floor(base * (body and fontScale or 1) * textScale + 0.5))
+			end
+		end
+	end
+
+	appliedFontScale, appliedTextScale = fontScale, textScale
+end
+
+---Apply text settings once a burst of changes, like dragging the size slider, settles.
+local function queueApplyText()
+	textApplyToken += 1
+
+	local token = textApplyToken
+
+	task.delay(FONT_APPLY_DELAY, function()
+		if token == textApplyToken then
+			applyText()
+		end
+	end)
+end
+
+---Load the icon sheet once.
+---@return string?
+local function loadIcons()
+	local success, asset = pcall(function()
+		if not isfolder("DeepVein") then
+			makefolder("DeepVein")
+		end
+
+		if not isfile(ICON_PATH) then
+			local data = game:HttpGet(ICON_URL)
+
+			if string.sub(data, 2, 4) ~= "PNG" then
+				return nil
+			end
+
+			writefile(ICON_PATH, data)
+		end
+
+		return getcustomasset(ICON_PATH)
+	end)
+
+	return success and asset or nil
+end
+
+---Point an icon image at a different icon.
+---@param image ImageLabel
+---@param name string
+local function setIcon(image, name)
+	local index = ICONS[name] or 0
+
+	image.ImageRectOffset = Vector2.new(index % ICON_COLUMNS * ICON_CELL, index // ICON_COLUMNS * ICON_CELL)
+end
+
+---Create an icon.
+---@param parent Instance
+---@param name string
+---@param size number
+---@param color string? a theme token
+---@param properties table?
+---@return ImageLabel
+local function icon(parent, name, size, color, properties)
+	local image = create("ImageLabel", {
+		BackgroundTransparency = 1,
+		Image = ui.iconAsset or "",
+		ImageColor3 = color or THEME.soft,
+		ImageRectSize = Vector2.new(ICON_CELL, ICON_CELL),
+		Size = UDim2.fromOffset(size, size),
+		Parent = parent,
+	})
+
+	setIcon(image, name)
+
+	for property, value in pairs(properties or {}) do
+		if COLOR_PROPERTIES[property] and type(value) == "string" then
+			setColor(image, property, value)
+		else
+			image[property] = value
+		end
+	end
+
+	return image
+end
+
+---Draw six grip dots, 10 by 16.
+---@param parent Instance
+---@param properties table?
+---@return Frame
+local function drawGrip(parent, properties)
+	local grip = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(10, 16),
+		Parent = parent,
+	})
+
+	for _, offset in ipairs({ { 2, 3 }, { 6, 3 }, { 2, 7 }, { 6, 7 }, { 2, 11 }, { 6, 11 } }) do
+		local dot = create("Frame", {
+			BackgroundColor3 = THEME.faint,
+			Position = UDim2.fromOffset(offset[1] - 0.3, offset[2] - 0.3),
+			Size = UDim2.fromOffset(2.6, 2.6),
+			Parent = grip,
+		})
+
+		pill(dot)
+	end
+
+	for property, value in pairs(properties or {}) do
+		grip[property] = value
+	end
+
+	return grip
+end
+
+---Fade grip dots in or out.
+---@param grip Frame
+---@param shown boolean
+local function setGripShown(grip, shown)
+	for _, dot in ipairs(grip:GetChildren()) do
+		if dot:IsA("Frame") then
+			tween(dot, { BackgroundTransparency = shown and 0 or 1 }, 0.16)
+		end
+	end
+end
+
+---Fade a background between two tokens while the pointer is over it.
+---@param button GuiObject
+---@param normal string
+---@param hovered string
+local function hover(button, normal, hovered)
+	button.MouseEnter:Connect(function()
+		fadeColor(button, "BackgroundColor3", hovered)
+	end)
+
+	button.MouseLeave:Connect(function()
+		fadeColor(button, "BackgroundColor3", normal)
+	end)
+end
+
+---Shrink a button while pressed and spring it back.
+---@param button GuiButton
+---@param amount number?
+local function addPress(button, amount)
+	local scale = create("UIScale", { Parent = button })
+	local pressed = false
+
+	button.MouseButton1Down:Connect(function()
+		pressed = true
+		tween(scale, { Scale = amount or 0.96 }, 0.08)
+	end)
+
+	-- Only spring back after a real press, so moving the mouse around creates no tweens.
+	for _, signal in ipairs({ button.MouseButton1Up, button.MouseLeave }) do
+		signal:Connect(function()
+			if pressed then
+				pressed = false
+				tween(scale, { Scale = 1 }, 0.3, Enum.EasingStyle.Back)
+			end
+		end)
+	end
+end
+
+---Set label text only when it changed.
+---@param target TextLabel
+---@param value string
+local function setText(target, value)
+	if target.Text ~= value then
+		target.Text = value
+	end
+end
+
+-- Last value shown by each bar.
+local barValues = setmetatable({}, { __mode = "k" })
+
+---Glide a progress bar only when its value changed.
+---@param fill Frame
+---@param alpha number
+local function setBar(fill, alpha)
+	alpha = math.clamp(alpha, 0, 1)
+
+	if math.abs(alpha - (barValues[fill] or -1)) > 0.001 then
+		barValues[fill] = alpha
+		tween(fill, { Size = UDim2.fromScale(alpha, 1) }, 0.5)
+	end
+end
+
+---Check for a click or touch.
+---@param input InputObject
+---@return boolean
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+---Check for pointer movement.
+---@param input InputObject
+---@return boolean
+local function isMove(input)
+	return input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch
+end
+
+---Get an input's position as a Vector2.
+---@param input InputObject
+---@return Vector2
+local function inputPosition(input)
+	return Vector2.new(input.Position.X, input.Position.Y)
+end
+
+---Check whether a point is inside a GUI object.
+---@param object GuiObject
+---@param position Vector2
+---@return boolean
+local function isInside(object, position)
+	local topLeft = object.AbsolutePosition
+	local bottomRight = topLeft + object.AbsoluteSize
+
+	return position.X >= topLeft.X and position.Y >= topLeft.Y and position.X <= bottomRight.X and position.Y <= bottomRight.Y
+end
+
+---Wait for a press to move far enough, then start a drag. A press that never moves is a click.
+---@param input InputObject
+---@param handlers table begin(position, start) returns a drag, click() runs on a plain click
+local function trackPress(input, handlers)
+	if pointer.drag or pointer.pending or ui.busy then
+		return
+	end
+
+	pointer.pending = { start = inputPosition(input), handlers = handlers }
+end
+
+---Run a callback without letting its error break the window.
+---@param labelText string
+---@param callback function?
+---@vararg any
+local function safeCall(labelText, callback, ...)
+	if not callback then
+		return
+	end
+
+	local success, message = pcall(callback, ...)
+
+	if not success then
+		warn(string.format("[DeepVein] %s: %s", labelText, tostring(message)))
+	end
+end
+
+---Ease a value from 0 to 1, fast then slow.
+---@param alpha number
+---@return number
+local function easeOut(alpha)
+	return 1 - (1 - alpha) ^ 4
+end
+
+---Check that the executor can save files.
+---@return boolean
+local function canSave()
+	return writefile ~= nil and readfile ~= nil and isfile ~= nil and isfolder ~= nil and makefolder ~= nil
+end
+
+---Create the save folders.
+local function ensureFolders()
+	if not isfolder(paths.folder) then
+		makefolder(paths.folder)
+	end
+
+	if not isfolder(paths.configs) then
+		makefolder(paths.configs)
+	end
+end
+
+---Read and decode a JSON file.
+---@param path string
+---@return table?
+local function readJson(path)
+	if not canSave() or not isfile(path) then
+		return nil
+	end
+
+	local success, value = pcall(function()
+		return httpService:JSONDecode(readfile(path))
+	end)
+
+	return success and type(value) == "table" and value or nil
+end
+
+-- Bumped on every layout change, so only the last one writes.
+local layoutSaveToken = 0
+
+---Save the layout shortly after the last change.
+function saveLayoutSoon()
+	if not canSave() or not defaultLayout then
+		return
+	end
+
+	layoutSaveToken += 1
+
+	local token = layoutSaveToken
+
+	refreshFooter()
+
+	task.delay(LAYOUT_SAVE_DELAY, function()
+		if token ~= layoutSaveToken or not Library.running then
+			return
+		end
+
+		pcall(function()
+			ensureFolders()
+			writefile(paths.layout, httpService:JSONEncode(captureLayout()))
+		end)
+	end)
+end
+
+---List the slot frames in a container, in order.
+---@param container Instance
+---@param except Instance?
+---@return Frame[]
+local function listSlots(container, except)
+	local slots = {}
+
+	for _, child in ipairs(container:GetChildren()) do
+		if child ~= except and child:GetAttribute("DeepVeinSlot") then
+			slots[#slots + 1] = child
+		end
+	end
+
+	table.sort(slots, function(left, right)
+		return left.LayoutOrder < right.LayoutOrder
+	end)
+
+	return slots
+end
+
+---Number slots 2, 4, 6..., leaving odd numbers free for markers.
+---@param container Instance
+---@param except Instance?
+local function renumber(container, except)
+	for index, slot in ipairs(listSlots(container, except)) do
+		slot.LayoutOrder = index * 2
+	end
+end
+
+---Find where a pointer height would insert into a container.
+---@param container Instance
+---@param except Instance?
+---@param y number
+---@return number
+local function insertIndex(container, except, y)
+	local slots = listSlots(container, except)
+
+	for index, slot in ipairs(slots) do
+		if y < slot.AbsolutePosition.Y + slot.AbsoluteSize.Y / 2 then
+			return index
+		end
+	end
+
+	return #slots + 1
+end
+
+---Create the outline left where a dragged item started.
+---@param container Instance
+---@param insertAt number
+---@param session table
+---@return Frame
+local function makeGhost(container, insertAt, session)
+	local outer = create("Frame", {
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		LayoutOrder = insertAt * 2 - 1,
+		Size = UDim2.new(1, 0, 0, session.height),
+		Parent = container,
+	})
+
+	local inner = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, session.height - session.gap),
+		Parent = outer,
+	})
+
+	local stroke = style(inner, session.radius, THEME.edgeStrong)
+
+	stroke.Transparency = 0.35
+
+	if session.ghostText then
+		text(inner, session.ghostText, 12, "body", THEME.dim, {
+			Size = UDim2.fromScale(1, 1),
+			TextXAlignment = Enum.TextXAlignment.Center,
+		})
+	end
+
+	return outer
+end
+
+---Create the glowing line that shows where a dragged item will land.
+---@param container Instance
+---@param insertAt number
+---@param session table
+---@return Frame
+local function makeMarker(container, insertAt, session)
+	local outer = create("Frame", {
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		LayoutOrder = insertAt * 2 - 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = container,
+	})
+
+	local line = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0),
+		BackgroundColor3 = THEME.accent,
+		Position = UDim2.new(0.5, 0, 0, session.markerTop),
+		Size = UDim2.new(1, -session.markerInset * 2, 0, 3),
+		Parent = outer,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 2), Parent = line })
+
+	local glow = create("UIStroke", { Color = THEME.accent, Thickness = 3, Transparency = 0.7, Parent = line })
+
+	glow.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+	return outer
+end
+
+---Move the landing line. Siblings slide apart where it opens and close where it left.
+---@param session table
+---@param container Instance
+---@param insertAt number
+local function moveMarker(session, container, insertAt)
+	if session.container == container and session.insertAt == insertAt then
+		return
+	end
+
+	local leaving = session.marker
+
+	if leaving then
+		tween(leaving, { Size = UDim2.new(1, 0, 0, 0) }, 0.18)
+
+		task.delay(0.19, function()
+			leaving:Destroy()
+		end)
+	end
+
+	session.container, session.insertAt, session.marker = container, insertAt, nil
+
+	-- Dropping right where the item started needs no line.
+	if container == session.ghostContainer and insertAt == session.ghostIndex then
+		return
+	end
+
+	renumber(container, session.slot)
+	session.marker = makeMarker(container, insertAt, session)
+	tween(session.marker, { Size = UDim2.new(1, 0, 0, session.markerHeight) }, 0.18)
+end
+
+---Glide a dragged item into its landing place, then call done with the frame that held the place.
+---@param session table
+---@param toPosition function turns a screen position into the item's Position
+---@param done function
+local function settle(session, toPosition, done)
+	local landing = session.marker or session.ghost
+
+	ui.busy = true
+
+	-- The line opens to full size while the start outline closes, so everything slides into place.
+	if session.marker then
+		for _, child in ipairs(landing:GetChildren()) do
+			child:Destroy()
+		end
+
+		tween(landing, { Size = UDim2.new(1, 0, 0, session.height) }, 0.26)
+		tween(session.ghost, { Size = UDim2.new(1, 0, 0, 0) }, 0.26)
+	end
+
+	local start = session.slot.Position
+	local startedAt = os.clock()
+	local gliding
+
+	gliding = connect(runService.RenderStepped, function()
+		local alpha = math.clamp((os.clock() - startedAt) / 0.3, 0, 1)
+		local target = toPosition(landing.AbsolutePosition)
+
+		session.slot.Position = start:Lerp(target, easeOut(alpha))
+
+		if alpha >= 1 then
+			gliding:Disconnect()
+
+			if Library.running then
+				done(landing)
+
+				if session.marker then
+					session.ghost:Destroy()
+				end
+
+				landing:Destroy()
+			end
+
+			ui.busy = false
+		end
+	end)
+end
+
+---Check whether a card can be seen right now.
+---@param card table
+---@return boolean
+local function isCardVisible(card)
+	if card.pop then
+		return ui.popLayer.Visible and not card.pop.collapsed
+	end
+
+	return ui.windowShown and not ui.minimized and currentPage == card.page
+end
+
+---Paint a tab as selected or not.
+---@param page table
+local function paintTab(page)
+	local selected = page == currentPage
+	local tab = page.tab
+
+	fadeColor(tab.button, "BackgroundColor3", selected and THEME.accentNav or THEME.inset)
+	tween(tab.button, { BackgroundTransparency = selected and 0 or 1 }, 0.18)
+	tween(tab.stroke, { Transparency = selected and 0 or 1 }, 0.18)
+	fadeColor(tab.name, "TextColor3", selected and THEME.accentText or THEME.soft)
+	fadeColor(tab.icon, "ImageColor3", selected and THEME.accent or THEME.soft)
+	tab.name.FontFace = selected and FONTS.medium or FONTS.body
+end
+
+---Count toggles that are on, per page, for the tab badges and page subtitles.
+function updateBadges()
+	for _, page in ipairs(pageList) do
+		local total, on = #page.toggleKeys, 0
+
+		for _, key in ipairs(page.toggleKeys) do
+			on += Library.toggles[key] and 1 or 0
+		end
+
+		setText(page.tab.badge, on > 0 and string.format("%d on", on) or "")
+
+		if page.subtitle and total > 0 then
+			local prefix = page.description ~= "" and page.description .. " " or ""
+
+			setText(page.subtitle, string.format("%s%d of %d running.", prefix, on, total))
+		end
+	end
+
+	for _, card in pairs(cards) do
+		if card.pop and card.pop.badge then
+			local on = 0
+
+			for _, key in ipairs(card.toggleKeys) do
+				on += Library.toggles[key] and 1 or 0
+			end
+
+			setText(card.pop.badge, on > 0 and string.format("%d on", on) or "")
+		end
+	end
+end
+
+---Show the hide key, config and theme in the footer.
+function refreshFooter()
+	if not ui.footerKey then
+		return
+	end
+
+	local settings = Library.settings
+	local key = settings.key == "RightShift" and "RShift" or settings.key == "LeftShift" and "LShift" or settings.key
+
+	setText(ui.footerKey, key)
+
+	local config = ui.activeConfig
+	local autoload = ui.autoloadName
+
+	ui.footerConfig.Text = config
+			and string.format(
+				'Config: <font color="%s">%s</font>%s',
+				hexOf(THEME.soft),
+				config,
+				config == autoload and " (autoload)" or ""
+			)
+		or "Config: none"
+
+	local floating = 0
+
+	for _, card in pairs(cards) do
+		floating += card.pop and 1 or 0
+	end
+
+	setText(
+		ui.footerRight,
+		floating > 0 and string.format("%d card%s popped out", floating, floating == 1 and "" or "s")
+			or "Theme: " .. settings.theme
+	)
+end
+
+---Get the height a card needs for its own content, ignoring any stretch.
+---@param card table
+---@return number
+local function naturalHeight(card)
+	local scale = ui.scale
+	local height = card.paddingValues[1] * 2 + card.body.AbsoluteSize.Y / scale
+
+	if card.header.Visible then
+		height += card.header.AbsoluteSize.Y / scale + card.gap
+	end
+
+	if card.note then
+		height = card.note.AbsoluteSize.Y / scale
+	end
+
+	return math.max(height, card.pop and 0 or card.minHeight or 0)
+end
+
+---Get the smallest size a card's constraint may take: its own minimum height, minus padding.
+---@param card table
+---@return Vector2
+local function baseMinimum(card)
+	return Vector2.new(0, card.minHeight and card.minHeight - card.paddingValues[1] * 2 or 0)
+end
+
+---Stretch the last card in each column of the page's bottom row down to the page's bottom edge, like the design.
+---@param page table
+local function stretchPage(page)
+	local lastRow = page.rows[#page.rows]
+
+	if not page.stretch or not lastRow or not page.frame.Visible or ui.busy then
+		return
+	end
+
+	local scale = ui.scale
+	local above = 0
+
+	for index = 1, #page.rows - 1 do
+		above += page.rows[index].frame.AbsoluteSize.Y / scale
+	end
+
+	local available = page.scroller.AbsoluteWindowSize.Y / scale - page.bottomPadding - above
+
+	for _, column in ipairs(lastRow.columns) do
+		local slots = listSlots(column)
+		local used = 0
+
+		for index, slot in ipairs(slots) do
+			local card = slotCards[slot]
+
+			if index < #slots then
+				card.stretch.MinSize = baseMinimum(card)
+				used += naturalHeight(card) + page.gap
+			elseif not card.pop then
+				local fill = math.max(naturalHeight(card), available - used)
+
+				card.stretch.MinSize = Vector2.new(0, math.max(fill - card.paddingValues[1] * 2, 0))
+			end
+		end
+	end
+end
+
+-- Pages waiting for a stretch on the next frame.
+local stretchQueue = {}
+
+---Stretch a page's columns once the layout has settled.
+---@param page table
+local function stretchSoon(page)
+	if not page or not page.stretch or stretchQueue[page] then
+		return
+	end
+
+	stretchQueue[page] = true
+
+	task.defer(function()
+		task.wait()
+		stretchQueue[page] = nil
+
+		if Library.running then
+			stretchPage(page)
+		end
+	end)
+end
+
+---Fade a page's cards in one after another.
+---@param page table
+local function reveal(page)
+	local scale = ui.scale
+	local targets = {}
+
+	stretchPage(page)
+	page.scroller.CanvasPosition = Vector2.zero
+	page.scroller.Position = UDim2.new(0, 0, 0, page.contentTop + 10)
+	tween(page.scroller, { Position = UDim2.new(0, 0, 0, page.contentTop) }, 0.34)
+
+	if page.title then
+		page.title.TextTransparency = 1
+		page.subtitle.TextTransparency = 1
+		tween(page.title, { TextTransparency = 0 }, 0.3)
+		tween(page.subtitle, { TextTransparency = 0 }, 0.3, nil, 0.05)
+	end
+
+	for _, card in ipairs(page.cards) do
+		if card.slot.Parent and card.slot.Parent ~= ui.dragLayer then
+			targets[#targets + 1] = card
+		end
+	end
+
+	table.sort(targets, function(left, right)
+		local leftY, rightY = left.slot.AbsolutePosition.Y, right.slot.AbsolutePosition.Y
+
+		if math.abs(leftY - rightY) > 4 then
+			return leftY < rightY
+		end
+
+		return left.slot.AbsolutePosition.X < right.slot.AbsolutePosition.X
+	end)
+
+	for index, card in ipairs(targets) do
+		local size = card.frame.AbsoluteSize / scale
+
+		if size.X < 1 or size.Y < 1 then
+			continue
+		end
+
+		-- A veil in the window color fades away, so the card seems to fade in.
+		local veil = create("Frame", {
+			BackgroundColor3 = THEME.window,
+			Size = UDim2.fromOffset(size.X, size.Y),
+			ZIndex = 5,
+			Parent = card.slot,
+		})
+
+		style(veil, 12)
+		tween(veil, { BackgroundTransparency = 1 }, 0.34, Enum.EasingStyle.Quad, (index - 1) * REVEAL_STAGGER)
+
+		task.delay((index - 1) * REVEAL_STAGGER + 0.36, function()
+			veil:Destroy()
+		end)
+	end
+end
+
+---Show one page.
+---@param name string
+function showPage(name)
+	local page = pages[name]
+
+	if not page or page == currentPage then
+		return
+	end
+
+	currentPage = page
+
+	for _, other in ipairs(pageList) do
+		other.frame.Visible = other == page
+		paintTab(other)
+	end
+
+	reveal(page)
+end
+
+---Create a small square icon button.
+---@param parent Instance
+---@param iconName string
+---@param properties table?
+---@return TextButton, ImageLabel
+local function iconButton(parent, iconName, properties)
+	local button = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundColor3 = THEME.chip,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(28, 28),
+		Text = "",
+		Parent = parent,
+	})
+
+	style(button, 7)
+	addPress(button, 0.9)
+
+	local image = icon(button, iconName, 14, THEME.muted, {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+	})
+
+	button.MouseEnter:Connect(function()
+		tween(button, { BackgroundTransparency = 0.2 }, 0.15)
+		fadeColor(image, "ImageColor3", button:GetAttribute("HoverToken") or THEME.text, 0.15)
+	end)
+
+	button.MouseLeave:Connect(function()
+		tween(button, { BackgroundTransparency = button:GetAttribute("RestTransparency") or 1 }, 0.15)
+		fadeColor(image, "ImageColor3", button:GetAttribute("RestToken") or THEME.muted, 0.15)
+	end)
+
+	for property, value in pairs(properties or {}) do
+		button[property] = value
+	end
+
+	return button, image
+end
+
+---Build a button in one of the design's styles.
+---@param parent Instance
+---@param label string
+---@param kind string? "ghost" (default), "text", "primary", "danger", "dangerSolid" or "dangerSoft"
+---@param callback function
+---@param height number?
+---@return TextButton
+local function makeButton(parent, label, kind, callback, height)
+	kind = kind or "ghost"
+
+	local styles = {
+		ghost = { bg = THEME.card, bgAlpha = 1, edge = THEME.buttonEdge, text = THEME.soft, font = "body" },
+		text = { bg = THEME.card, bgAlpha = 1, edge = THEME.buttonEdge, text = THEME.text, font = "body" },
+		primary = { bg = THEME.accent, bgAlpha = 0, text = THEME.accentInk, font = "bold" },
+		danger = { bg = THEME.card, bgAlpha = 1, edge = THEME.dangerEdge, text = THEME.dangerText, font = "body" },
+		dangerSolid = { bg = THEME.dangerSolid, bgAlpha = 0, text = THEME.dangerInk, font = "bold" },
+		dangerSoft = { bg = THEME.dangerBg, bgAlpha = 0, edge = THEME.dangerEdge, text = THEME.dangerText, font = "medium" },
+	}
+	local look = styles[kind] or styles.ghost
+	local button = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundColor3 = look.bg,
+		BackgroundTransparency = look.bgAlpha,
+		FontFace = FONTS[look.font],
+		Size = UDim2.new(1, 0, 0, height or 34),
+		Text = label,
+		TextColor3 = look.text,
+		TextSize = textSize(look.font, 13),
+		Parent = parent,
+	})
+
+	style(button, 9, look.edge)
+	addPress(button)
+
+	button.MouseEnter:Connect(function()
+		if look.bgAlpha == 1 then
+			fadeColor(button, "BackgroundColor3", THEME.chip)
+			tween(button, { BackgroundTransparency = 0.4 }, 0.15)
+		else
+			tween(button, { BackgroundTransparency = 0.12 }, 0.15)
+		end
+	end)
+
+	button.MouseLeave:Connect(function()
+		tween(button, { BackgroundTransparency = look.bgAlpha }, 0.15)
+	end)
+
+	button.MouseButton1Click:Connect(function()
+		safeCall(label, callback)
+	end)
+
+	return button
+end
+
+---Build the panel that takes a card's place while it floats.
+---@param card table
+---@param height number
+---@return Frame
+local function buildDockNote(card, height)
+	local note = create("Frame", {
+		BackgroundColor3 = THEME.dock,
+		ClipsDescendants = true,
+		LayoutOrder = 3,
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = card.frame,
+	})
+
+	card.noteStroke = style(note, 12, THEME.accentEdge)
+
+	local holder = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, -40, 0, 0),
+		Parent = note,
+	})
+
+	local layout = list(holder, 12)
+
+	layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+
+	icon(holder, "external-link", 32, THEME.accent, { LayoutOrder = 1 })
+	card.noteTitle = text(holder, card.title .. " is popped out", 15, "medium", THEME.accentText, {
+		LayoutOrder = 2,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+	text(holder, "It's floating over the game. Its settings still save with your config.", 12, "body", THEME.muted, {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = 3,
+		Size = UDim2.new(0, 240, 0, 0),
+		TextTruncate = Enum.TextTruncate.None,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+
+	local button = makeButton(holder, "Dock it back here", "ghost", function()
+		dock(card)
+	end)
+
+	button.AutomaticSize = Enum.AutomaticSize.X
+	button.Size = UDim2.fromOffset(0, 34)
+	button.LayoutOrder = 4
+	button.FontFace = FONTS.medium
+	setColor(button, "BackgroundColor3", THEME.accentBg)
+	button.BackgroundTransparency = 0
+	setColor(button, "TextColor3", THEME.accentText)
+	setColor(button:FindFirstChildOfClass("UIStroke"), "Color", THEME.accentEdge)
+	pad(button, 0, 16)
+
+	return note
+end
+
+---Show the dock target while a floating card hovers over the window.
+---@param card table
+---@param hovering boolean
+local function setDockHover(card, hovering)
+	if card.dockHover == hovering or not card.note then
+		return
+	end
+
+	card.dockHover = hovering
+	fadeColor(card.noteStroke, "Color", hovering and THEME.accent or THEME.accentEdge)
+	fadeColor(card.note, "BackgroundColor3", hovering and THEME.accentBg or THEME.dock)
+	card.noteTitle.Text = hovering and "Release to dock it here" or card.title .. " is popped out"
+	fadeColor(card.pop.stroke, "Color", hovering and THEME.accent or THEME.edge)
+end
+
+---Fold a floating card down to its header, or open it again.
+---@param card table
+---@param collapsed boolean
+---@param instant boolean?
+local function setCollapsed(card, collapsed, instant)
+	local pop = card.pop
+
+	if not pop or pop.collapsed == collapsed then
+		return
+	end
+
+	pop.collapsed = collapsed
+	pop.token += 1
+
+	local token = pop.token
+	local content = pop.content
+	local full = pop.wrap.AbsoluteSize.Y / ui.scale
+	local duration = instant and 0 or 0.28
+
+	setIcon(pop.collapseIcon, collapsed and "chevron-down" or "minus")
+	pop.line.Visible = not collapsed
+	pop.filler.Visible = not collapsed
+	pop.dot.Visible = collapsed
+	pop.badge.Visible = collapsed
+	content.AutomaticSize = Enum.AutomaticSize.None
+
+	if collapsed then
+		content.Size = UDim2.new(1, 0, 0, full)
+		tween(content, { Size = UDim2.new(1, 0, 0, 0) }, duration)
+		tween(pop.frame, { Size = UDim2.fromOffset(260, 0) }, duration)
+	else
+		content.Size = UDim2.new(1, 0, 0, 0)
+		tween(content, { Size = UDim2.new(1, 0, 0, full) }, duration)
+		tween(pop.frame, { Size = UDim2.fromOffset(pop.width, 0) }, duration)
+
+		task.delay(duration + 0.02, function()
+			if pop.token == token and not pop.collapsed then
+				content.AutomaticSize = Enum.AutomaticSize.Y
+				content.Size = UDim2.new(1, 0, 0, 0)
+			end
+		end)
+	end
+
+	updateBadges()
+	saveLayoutSoon()
+end
+
+---Keep a floating window on screen.
+---@param position Vector2
+---@param size Vector2
+---@return Vector2
+local function clampToScreen(position, size)
+	local viewport = ui.viewport
+
+	return Vector2.new(
+		math.clamp(position.X, 0, math.max(viewport.X - size.X, 0)),
+		math.clamp(position.Y, 0, math.max(viewport.Y - 44, 0))
+	)
+end
+
+---Build the floating window for a card.
+---@param card table
+---@param width number
+---@return table
+local function buildPopout(card, width)
+	local pop = { collapsed = false, token = 0, width = width }
+	local frame = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = THEME.window,
+		ClipsDescendants = true,
+		Size = UDim2.fromOffset(width, 0),
+		Parent = ui.popLayer,
+	})
+
+	glassy[frame] = 0
+	frame.BackgroundTransparency = getLook().glass
+	pop.frame = frame
+	pop.stroke = style(frame, 12, THEME.edge)
+	pop.scale = create("UIScale", { Scale = ui.scale, Parent = frame })
+	list(frame, 0)
+
+	local header = create("Frame", {
+		Active = true,
+		BackgroundColor3 = THEME.header,
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, 40),
+		Parent = frame,
+	})
+
+	glassy[header] = 0
+	style(header, 12)
+	pop.filler = create("Frame", {
+		BackgroundColor3 = THEME.header,
+		Position = UDim2.new(0, 0, 1, -12),
+		Size = UDim2.new(1, 0, 0, 12),
+		Parent = header,
+	})
+	pop.line = create("Frame", {
+		BackgroundColor3 = THEME.line,
+		Position = UDim2.new(0, 0, 1, -1),
+		Size = UDim2.new(1, 0, 0, 1),
+		Parent = header,
+	})
+
+	local row = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Parent = header,
+	})
+
+	pad(row, 0, 6, 0, 12)
+	list(row, 8, true)
+	drawGrip(row, { LayoutOrder = 1 })
+	icon(row, "gem", 14, THEME.accent, { LayoutOrder = 2 })
+
+	pop.dot = create("Frame", {
+		BackgroundColor3 = THEME.accent,
+		LayoutOrder = 3,
+		Size = UDim2.fromOffset(8, 8),
+		Visible = false,
+		Parent = row,
+	})
+
+	pill(pop.dot)
+
+	local title = text(row, card.title, 13, "medium", THEME.text, { LayoutOrder = 4, Size = UDim2.new(0, 10, 1, 0) })
+
+	create("UIFlexItem", { FlexMode = Enum.UIFlexMode.Fill, Parent = title })
+
+	pop.badge = text(row, "", 11, "mono", THEME.accent, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 5,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextTruncate = Enum.TextTruncate.None,
+		Visible = false,
+	})
+
+	local collapseButton, collapseIcon = iconButton(row, "minus", { LayoutOrder = 6 })
+
+	pop.collapseIcon = collapseIcon
+
+	local dockButton, dockIcon = iconButton(row, "arrow-down-to-line", { LayoutOrder = 7 })
+
+	dockButton:SetAttribute("RestTransparency", 0)
+	dockButton:SetAttribute("RestToken", THEME.accent)
+	dockButton:SetAttribute("HoverToken", THEME.accentText)
+	setColor(dockButton, "BackgroundColor3", THEME.accentBg)
+	dockButton.BackgroundTransparency = 0
+	setColor(dockIcon, "ImageColor3", THEME.accent)
+
+	collapseButton.MouseButton1Click:Connect(function()
+		setCollapsed(card, not pop.collapsed)
+	end)
+
+	dockButton.MouseButton1Click:Connect(function()
+		dock(card)
+	end)
+
+	pop.content = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = frame,
+	})
+	pop.wrap = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = pop.content,
+	})
+
+	pad(pop.wrap, 12)
+
+	-- Drag the header to move it. Drop it over the window to dock it.
+	header.InputBegan:Connect(function(input)
+		if not isPress(input) or pointer.drag or ui.busy then
+			return
+		end
+
+		local start = inputPosition(input)
+		local origin = Vector2.new(frame.Position.X.Offset, frame.Position.Y.Offset)
+		local overWindow = false
+
+		tween(pop.scale, { Scale = ui.scale * 1.02 }, 0.2, Enum.EasingStyle.Back)
+
+		pointer.drag = {
+			move = function(position)
+				local target = clampToScreen(origin + position - start, frame.AbsoluteSize)
+
+				frame.Position = UDim2.fromOffset(target.X, target.Y)
+				overWindow = ui.windowShown and not ui.minimized and isInside(ui.main, position)
+
+				if overWindow and currentPage ~= card.page then
+					showPage(card.page.name)
+				end
+
+				setDockHover(card, overWindow)
+			end,
+			finish = function()
+				tween(pop.scale, { Scale = ui.scale }, 0.24, Enum.EasingStyle.Back)
+				setDockHover(card, false)
+
+				if overWindow then
+					dock(card)
+				else
+					saveLayoutSoon()
+				end
+			end,
+		}
+	end)
+
+	return pop
+end
+
+---Hide or show a card's own frame while it floats.
+---@param card table
+---@param floating boolean
+local function setCardFloating(card, floating)
+	card.header.Visible = not floating and card.headerShown
+	card.padding.PaddingTop = UDim.new(0, floating and 0 or card.paddingValues[1])
+	card.padding.PaddingBottom = UDim.new(0, floating and 0 or card.paddingValues[1])
+	card.padding.PaddingLeft = UDim.new(0, floating and 0 or card.paddingValues[2])
+	card.padding.PaddingRight = UDim.new(0, floating and 0 or card.paddingValues[2])
+	glassy[card.frame] = (not floating) and 0 or nil
+	card.frame.BackgroundTransparency = floating and 1 or getLook().glass
+	card.stroke.Transparency = floating and 1 or 0
+
+	card.stretch.MinSize = floating and Vector2.zero or baseMinimum(card)
+	stretchSoon(card.page)
+
+	for _, overlay in ipairs(card.overlays) do
+		overlay.Visible = false
+	end
+end
+
+---Float a card over the game.
+---@param card table
+---@param restore Vector2? a saved position, placed without animation
+function popOut(card, restore)
+	if card.pop then
+		return
+	end
+
+	local scale = ui.scale
+	local start = card.frame.AbsolutePosition
+	local width = card.frame.AbsoluteSize.X / scale
+	local height = card.frame.AbsoluteSize.Y / scale
+
+	if width < 50 then
+		width = DEFAULT_POP_WIDTH
+	end
+
+	local pop = buildPopout(card, width)
+
+	card.pop = pop
+	setCardFloating(card, true)
+	card.note = buildDockNote(card, restore and DOCK_NOTE_HEIGHT or math.max(height, 60))
+	card.body.Parent = pop.wrap
+
+	if restore then
+		pop.frame.Position = UDim2.fromOffset(restore.X, restore.Y)
+	else
+		local target = clampToScreen(start + POP_OFFSET, Vector2.new(width * scale, 100))
+
+		pop.frame.Position = UDim2.fromOffset(start.X, start.Y)
+		pop.scale.Scale = scale * 0.94
+		tween(pop.frame, { Position = UDim2.fromOffset(target.X, target.Y) }, 0.36)
+		tween(pop.scale, { Scale = scale }, 0.4, Enum.EasingStyle.Back)
+		tween(card.note, { Size = UDim2.new(1, 0, 0, DOCK_NOTE_HEIGHT) }, 0.32)
+	end
+
+	updateBadges()
+	saveLayoutSoon()
+end
+
+---Put a floating card back in its place in the window.
+---@param card table
+---@param instant boolean?
+function dock(card, instant)
+	local pop = card.pop
+
+	if not pop or pop.docking then
+		return
+	end
+
+	pop.docking = true
+
+	local function finish()
+		card.body.Parent = card.frame
+
+		if card.note then
+			card.note:Destroy()
+			card.note = nil
+		end
+
+		pop.frame:Destroy()
+		card.pop = nil
+		card.dockHover = false
+		setCardFloating(card, false)
+		saveLayoutSoon()
+	end
+
+	local visible = not instant and ui.windowShown and not ui.minimized and currentPage == card.page
+
+	if not visible then
+		finish()
+
+		return
+	end
+
+	if pop.collapsed then
+		pop.content.AutomaticSize = Enum.AutomaticSize.Y
+	end
+
+	local paddingValues = card.paddingValues
+	local cardHeight = card.body.AbsoluteSize.Y / ui.scale
+		+ paddingValues[1] * 2
+		+ (card.headerShown and card.header.AbsoluteSize.Y / ui.scale + card.gap or 0)
+	local target = card.frame.AbsolutePosition
+
+	tween(pop.frame, { Position = UDim2.fromOffset(target.X, target.Y) }, 0.28)
+	tween(pop.scale, { Scale = ui.scale * 0.97 }, 0.28)
+	tween(card.note, { Size = UDim2.new(1, 0, 0, math.max(cardHeight, card.minHeight or 0)) }, 0.28)
+	task.delay(0.28, function()
+		if Library.running then
+			finish()
+		end
+	end)
+end
+
+---Lift a dragged item: tilt it, light its edge and drop a shadow.
+---@param target GuiObject the visible box
+---@param stroke UIStroke
+---@param shadow Frame
+---@param tilt number
+---@param slot Frame
+local function lift(target, stroke, shadow, tilt, slot)
+	fadeColor(target, "BackgroundColor3", THEME.lift, 0.2)
+	tween(target, { BackgroundTransparency = 0 }, 0.2)
+	fadeColor(stroke, "Color", THEME.accent, 0.2)
+	tween(stroke, { Transparency = 0 }, 0.2)
+	tween(slot, { Rotation = tilt }, 0.28, Enum.EasingStyle.Back)
+	tween(shadow, { BackgroundTransparency = 0.45 }, 0.26)
+end
+
+---Put a lifted item down again.
+---@param target GuiObject
+---@param stroke UIStroke
+---@param shadow Frame
+---@param slot Frame
+---@param rest table background, backgroundAlpha, stroke, strokeAlpha
+local function putDown(target, stroke, shadow, slot, rest)
+	fadeColor(target, "BackgroundColor3", rest.background, 0.26)
+	tween(target, { BackgroundTransparency = rest.backgroundAlpha }, 0.26)
+	fadeColor(stroke, "Color", rest.stroke, 0.26)
+	tween(stroke, { Transparency = rest.strokeAlpha }, 0.26)
+	tween(slot, { Rotation = 0 }, 0.3, Enum.EasingStyle.Back)
+	tween(shadow, { BackgroundTransparency = 1 }, 0.24)
+end
+
+---Find the column and position a pointer is over.
+---@param page table
+---@param position Vector2
+---@param except Instance
+---@return Frame, number
+local function findCardTarget(page, position, except)
+	local bestColumn, bestDistance = nil, math.huge
+
+	for _, column in ipairs(page:GetColumns()) do
+		local topLeft = column.AbsolutePosition
+		local bottomRight = topLeft + Vector2.new(column.AbsoluteSize.X, math.max(column.AbsoluteSize.Y, 40))
+		local dx = position.X < topLeft.X and topLeft.X - position.X
+			or position.X > bottomRight.X and position.X - bottomRight.X
+			or 0
+		local dy = position.Y < topLeft.Y and topLeft.Y - position.Y
+			or position.Y > bottomRight.Y and position.Y - bottomRight.Y
+			or 0
+		local distance = dx * dx + dy * dy
+
+		if distance < bestDistance then
+			bestColumn, bestDistance = column, distance
+		end
+	end
+
+	return bestColumn, insertIndex(bestColumn, except, position.Y)
+end
+
+---Create a drop shadow in the drag layer.
+---@param width number
+---@param height number
+---@param radius number
+---@return Frame
+local function makeShadow(width, height, radius)
+	local shadow = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0),
+		BackgroundColor3 = THEME.shadow,
+		BackgroundTransparency = 1,
+		Size = UDim2.fromOffset(width + 8, height + 8),
+		Parent = ui.dragLayer,
+	})
+
+	style(shadow, radius + 4)
+
+	return shadow
+end
+
+---Start dragging a card around its page.
+---@param card table
+---@param position Vector2
+---@param start Vector2
+---@return table?
+local function beginCardDrag(card, position, start)
+	local page = card.page
+
+	if card.pop or page ~= currentPage then
+		return nil
+	end
+
+	local scale = ui.scale
+	local slot = card.slot
+	local layer = ui.dragLayer
+	local column = slot.Parent
+	local absolute = slot.AbsolutePosition
+	local width = slot.AbsoluteSize.X / scale
+	local session = {
+		slot = slot,
+		height = slot.AbsoluteSize.Y / scale,
+		gap = page.gap,
+		radius = 12,
+		markerHeight = page.gap + 6,
+		markerTop = math.floor((page.gap + 6) / 2) - 1,
+		markerInset = 0,
+		ghostText = card.title .. " was here",
+	}
+
+	local before = 0
+
+	for _, other in ipairs(listSlots(column, slot)) do
+		before += other.LayoutOrder < slot.LayoutOrder and 1 or 0
+	end
+
+	renumber(column, slot)
+	session.ghostIndex = before + 1
+	session.ghostContainer = column
+	session.container, session.insertAt = column, session.ghostIndex
+	session.ghost = makeGhost(column, session.ghostIndex, session)
+
+	local shadow = makeShadow(width, session.height - page.gap, 12)
+
+	slot.Parent = layer
+	slot.AnchorPoint = Vector2.new(0.5, 0)
+	slot.Size = UDim2.fromOffset(width, 0)
+
+	local grab = start - absolute
+
+	---Place the card under the pointer.
+	---@param at Vector2
+	local function place(at)
+		local origin = layer.AbsolutePosition
+		local x = (at.X - grab.X - origin.X) / scale + width / 2
+		local y = (at.Y - grab.Y - origin.Y) / scale
+
+		slot.Position = UDim2.fromOffset(x, y)
+	end
+
+	---Move the line to where the card would land.
+	local function retarget()
+		local target, insertAt = findCardTarget(page, pointer.position, slot)
+
+		moveMarker(session, target, insertAt)
+	end
+
+	place(position)
+	lift(card.frame, card.stroke, shadow, 1.5, slot)
+
+	-- Keep the shadow under the card, and scroll the page while the card is held near its top or bottom.
+	local following = connect(runService.RenderStepped, function(deltaTime)
+		local scroller = page.scroller
+		local top = scroller.AbsolutePosition.Y
+		local bottom = top + scroller.AbsoluteSize.Y
+		local y = pointer.position.Y
+		local speed = 0
+
+		shadow.Position = UDim2.new(slot.Position.X, slot.Position.Y + UDim.new(0, 12))
+
+		if session.settling then
+			return
+		end
+
+		if y < top + EDGE_SCROLL_ZONE then
+			speed = -EDGE_SCROLL_SPEED * math.clamp(1 - (y - top) / EDGE_SCROLL_ZONE, 0, 1)
+		elseif y > bottom - EDGE_SCROLL_ZONE then
+			speed = EDGE_SCROLL_SPEED * math.clamp(1 - (bottom - y) / EDGE_SCROLL_ZONE, 0, 1)
+		end
+
+		if speed ~= 0 then
+			local limit = math.max(scroller.AbsoluteCanvasSize.Y - scroller.AbsoluteWindowSize.Y, 0)
+
+			scroller.CanvasPosition = Vector2.new(0, math.clamp(scroller.CanvasPosition.Y + speed * deltaTime, 0, limit))
+			retarget()
+		end
+	end)
+
+	session.move = function(at)
+		place(at)
+		retarget()
+	end
+
+	session.finish = function()
+		session.settling = true
+		putDown(card.frame, card.stroke, shadow, slot, {
+			background = card.restBackground,
+			backgroundAlpha = getLook().glass,
+			stroke = card.restStroke,
+			strokeAlpha = 0,
+		})
+
+		settle(session, function(target)
+			local origin = layer.AbsolutePosition
+
+			return UDim2.fromOffset((target.X - origin.X) / scale + width / 2, (target.Y - origin.Y) / scale)
+		end, function(landing)
+			following:Disconnect()
+			slot.Parent = landing.Parent
+			slot.AnchorPoint = Vector2.zero
+			slot.Position = UDim2.new()
+			slot.Size = UDim2.new(1, 0, 0, 0)
+			slot.Rotation = 0
+			slot.LayoutOrder = landing.LayoutOrder
+			shadow:Destroy()
+
+			task.defer(function()
+				renumber(slot.Parent)
+				stretchSoon(page)
+				saveLayoutSoon()
+			end)
+		end)
+	end
+
+	return session
+end
+
+---Start dragging a tab up or down its rail section.
+---@param page table
+---@param position Vector2
+---@param start Vector2
+---@return table?
+local function beginTabDrag(page, position, start)
+	if page.pinned then
+		return nil
+	end
+
+	local scale = ui.scale
+	local slot = page.tab.slot
+	local container = slot.Parent
+	local layer = ui.dragLayer
+	local absolute = slot.AbsolutePosition
+	local width = slot.AbsoluteSize.X / scale
+	local session = {
+		slot = slot,
+		height = TAB_HEIGHT + TAB_GAP,
+		gap = TAB_GAP,
+		radius = 9,
+		markerHeight = 7,
+		markerTop = 2,
+		markerInset = 6,
+	}
+
+	local before = 0
+
+	for _, other in ipairs(listSlots(container, slot)) do
+		before += other.LayoutOrder < slot.LayoutOrder and 1 or 0
+	end
+
+	renumber(container, slot)
+	session.ghostIndex = before + 1
+	session.ghostContainer = container
+	session.container, session.insertAt = container, session.ghostIndex
+	session.ghost = makeGhost(container, session.ghostIndex, session)
+
+	local shadow = makeShadow(width, TAB_HEIGHT, 9)
+
+	slot.Parent = layer
+	slot.AnchorPoint = Vector2.new(0.5, 0)
+	slot.Size = UDim2.fromOffset(width, TAB_HEIGHT + TAB_GAP)
+
+	local grab = start - absolute
+	local x = (absolute.X - layer.AbsolutePosition.X) / scale + width / 2
+
+	---Place the tab under the pointer, inside its section.
+	---@param at Vector2
+	local function place(at)
+		local origin = layer.AbsolutePosition
+		local top = (container.AbsolutePosition.Y - origin.Y) / scale
+		local bottom = top + container.AbsoluteSize.Y / scale - TAB_HEIGHT
+		local y = math.clamp((at.Y - grab.Y - origin.Y) / scale, top - 8, math.max(bottom, top) + 8)
+
+		slot.Position = UDim2.fromOffset(x, y)
+		shadow.Position = UDim2.fromOffset(x, y + 10)
+	end
+
+	place(position)
+	page.tab.button.BackgroundTransparency = 0
+	page.tab.stroke.Transparency = 0
+	lift(page.tab.button, page.tab.stroke, shadow, -2, slot)
+
+	session.move = function(at)
+		place(at)
+		moveMarker(session, container, insertIndex(container, slot, at.Y))
+	end
+
+	session.finish = function()
+		local selected = page == currentPage
+
+		putDown(page.tab.button, page.tab.stroke, shadow, slot, {
+			background = selected and THEME.accentNav or THEME.inset,
+			backgroundAlpha = selected and 0 or 1,
+			stroke = THEME.accentEdge,
+			strokeAlpha = selected and 0 or 1,
+		})
+
+		settle(session, function(target)
+			local origin = layer.AbsolutePosition
+
+			return UDim2.fromOffset(x, (target.Y - origin.Y) / scale)
+		end, function(landing)
+			slot.Parent = container
+			slot.AnchorPoint = Vector2.zero
+			slot.Position = UDim2.new()
+			slot.Size = UDim2.new(1, 0, 0, TAB_HEIGHT + TAB_GAP)
+			slot.Rotation = 0
+			slot.LayoutOrder = landing.LayoutOrder
+			shadow:Destroy()
+
+			task.defer(function()
+				renumber(container)
+				paintTab(page)
+				saveLayoutSoon()
+			end)
+		end)
+	end
+
+	return session
+end
+
+---Set a toggle and redraw everything bound to it.
+---@param key string
+---@param enabled boolean
+local function setToggle(key, enabled)
+	if Library.toggles[key] == enabled then
+		return
+	end
+
+	Library.toggles[key] = enabled
+
+	for _, paint in ipairs(keyPaints[key] or {}) do
+		paint()
+	end
+
+	for _, watcher in ipairs(toggleWatchers[key] or {}) do
+		safeCall(key, watcher, enabled)
+	end
+
+	updateBadges()
+end
+
+---Register a function to run when a toggle changes.
+---@param key string
+---@param callback function
+local function watchToggle(key, callback)
+	toggleWatchers[key] = toggleWatchers[key] or {}
+	table.insert(toggleWatchers[key], callback)
+end
+
+---Redraw every control from its value, and tell watchers about toggles that changed.
+local function repaintAll()
+	for key, keyList in pairs(keyPaints) do
+		local changed = false
+
+		for _, paint in ipairs(keyList) do
+			changed = paint() or changed
+		end
+
+		if changed then
+			for _, watcher in ipairs(toggleWatchers[key] or {}) do
+				safeCall(key, watcher, Library.toggles[key] == true)
+			end
+		end
+	end
+
+	for _, paint in ipairs(paints) do
+		paint()
+	end
+
+	updateBadges()
+end
+
+---Build a switch: a 40 by 22 track with a sliding knob.
+---@param parent Instance
+---@param properties table?
+---@return Frame, function
+local function makeSwitch(parent, properties)
+	local track = create("Frame", {
+		BackgroundColor3 = THEME.track,
+		Size = UDim2.fromOffset(40, 22),
+		Parent = parent,
+	})
+
+	pill(track)
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		BackgroundColor3 = THEME.muted,
+		Position = UDim2.new(0, 3, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		Parent = track,
+	})
+
+	pill(knob)
+
+	local knobScale = create("UIScale", { Parent = knob })
+
+	for property, value in pairs(properties or {}) do
+		track[property] = value
+	end
+
+	---Show on or off.
+	---@param enabled boolean
+	---@param animate boolean
+	local function show(enabled, animate)
+		local duration = animate and 0.22 or 0
+
+		fadeColor(track, "BackgroundColor3", enabled and THEME.accent or THEME.track, duration)
+		fadeColor(knob, "BackgroundColor3", enabled and THEME.ink or THEME.muted, duration)
+		tween(knob, { Position = UDim2.new(0, enabled and 21 or 3, 0.5, 0) }, animate and 0.34 or 0, Enum.EasingStyle.Back)
+
+		if animate then
+			-- The knob squashes as it travels.
+			knobScale.Scale = 0.8
+			tween(knobScale, { Scale = 1 }, 0.4, Enum.EasingStyle.Back)
+		end
+	end
+
+	return track, show
+end
+
+---Get the next layout position in a card's body.
+---@param card table
+---@return number
+local function nextOrder(card)
+	card.order += 1
+
+	return card.order
+end
+
+---Create a block in a card's body. With showWhen, it folds away while that toggle is off.
+---@param card table
+---@param options table? showWhen, gap, top
+---@return Frame
+local function addBlock(card, options)
+	options = options or {}
+
+	local outer = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(card),
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = card.body,
+	})
+
+	local inner = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = outer,
+	})
+
+	if options.top then
+		pad(inner, options.top, 0, 0, 0)
+	end
+
+	list(inner, options.gap or 8)
+	card.lastRow = nil
+
+	local key = options.showWhen
+
+	if key then
+		local token = 0
+
+		outer.ClipsDescendants = true
+
+		---Unfold or fold the block.
+		---@param open boolean
+		local function setOpen(open)
+			token += 1
+
+			local current = token
+
+			if open then
+				outer.AutomaticSize = Enum.AutomaticSize.None
+				outer.Size = UDim2.new(1, 0, 0, 0)
+				outer.Visible = true
+
+				task.spawn(function()
+					-- Measure after a frame, once the hidden content has a size.
+					task.wait()
+
+					if token ~= current then
+						return
+					end
+
+					tween(outer, { Size = UDim2.new(1, 0, 0, inner.AbsoluteSize.Y / ui.scale) }, 0.34, Enum.EasingStyle.Back)
+					task.wait(0.36)
+
+					if token == current then
+						outer.AutomaticSize = Enum.AutomaticSize.Y
+						outer.Size = UDim2.new(1, 0, 0, 0)
+					end
+				end)
+			else
+				outer.AutomaticSize = Enum.AutomaticSize.None
+				outer.Size = UDim2.new(1, 0, 0, inner.AbsoluteSize.Y / ui.scale)
+				tween(outer, { Size = UDim2.new(1, 0, 0, 0) }, 0.22)
+
+				task.delay(0.22, function()
+					if token == current then
+						outer.Visible = false
+					end
+				end)
+			end
+		end
+
+		watchToggle(key, setOpen)
+
+		if not Library.toggles[key] then
+			outer.AutomaticSize = Enum.AutomaticSize.None
+			outer.Visible = false
+		end
+	end
+
+	return inner
+end
+
+---Build a segmented control: the design's tab strip.
+---@param parent Instance
+---@param count number
+---@param isSelected function
+---@param onSelect function
+---@param labelFor function returns the rich text for a segment
+---@return table
+local function makeSegmented(parent, count, isSelected, onSelect, labelFor)
+	local frame = create("Frame", {
+		BackgroundColor3 = THEME.deep,
+		Size = UDim2.new(1, 0, 0, 40),
+		Parent = parent,
+	})
+
+	style(frame, 10, THEME.divider)
+	pad(frame, 3)
+
+	local highlight = create("Frame", {
+		BackgroundColor3 = THEME.chip,
+		Size = UDim2.fromScale(1 / count, 1),
+		Parent = frame,
+	})
+
+	style(highlight, 8)
+
+	local segmented = { frame = frame, buttons = {} }
+
+	for index = 1, count do
+		local button = create("TextButton", {
+			AutoButtonColor = false,
+			BackgroundTransparency = 1,
+			FontFace = FONTS.body,
+			Position = UDim2.fromScale((index - 1) / count, 0),
+			RichText = true,
+			Size = UDim2.fromScale(1 / count, 1),
+			Text = "",
+			TextColor3 = THEME.muted,
+			TextSize = textSize("body", 13),
+			ZIndex = 2,
+			Parent = frame,
+		})
+
+		segmented.buttons[index] = button
+		button.MouseButton1Click:Connect(function()
+			onSelect(index)
+			segmented.paint()
+		end)
+	end
+
+	local shown = nil
+
+	---Slide the highlight to the selected segment and refresh the labels.
+	function segmented.paint()
+		for index, button in ipairs(segmented.buttons) do
+			local selected = isSelected(index)
+
+			button.FontFace = selected and FONTS.medium or FONTS.body
+			setColor(button, "TextColor3", selected and THEME.text or THEME.muted)
+			button.Text = labelFor(index, selected)
+
+			if selected and shown ~= index then
+				tween(highlight, { Position = UDim2.fromScale((index - 1) / count, 0) }, shown and 0.3 or 0)
+				shown = index
+			end
+		end
+	end
+
+	segmented.paint()
+
+	return segmented
+end
+
+---Add a switch row with a title and description. Read it from Library.toggles[key].
+---@param key string
+---@param title string
+---@param description string?
+---@param default boolean?
+---@param callback function? called with the new state
+---@return TextButton
+function Card:AddToggle(key, title, description, default, callback)
+	if Library.toggles[key] == nil then
+		Library.toggles[key] = default == true
+	end
+
+	toggleKeys[key] = self.page
+	table.insert(self.page.toggleKeys, key)
+	table.insert(self.toggleKeys, key)
+
+	local tall = description ~= nil and description ~= ""
+	local height = tall and 52 or 44
+	local row = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(self),
+		Size = UDim2.new(1, 0, 0, height),
+		Text = "",
+		Parent = self.body,
+	})
+
+	-- A divider sits under every row that has another row after it.
+	if self.lastRow then
+		create("Frame", {
+			BackgroundColor3 = THEME.divider,
+			Position = UDim2.new(0, 0, 1, 1),
+			Size = UDim2.new(1, 0, 0, 1),
+			Parent = self.lastRow,
+		})
+	end
+
+	self.lastRow = row
+
+	local titleSize = textSize("medium", 15)
+	local descriptionSize = textSize("body", 12)
+	local top = math.floor((height - titleSize - (tall and descriptionSize or 0)) / 2) + 1
+
+	text(row, title, 15, "medium", THEME.text, {
+		Position = UDim2.fromOffset(0, top),
+		Size = UDim2.new(1, -56, 0, titleSize),
+	})
+
+	if tall then
+		text(row, description, 12, "body", THEME.muted, {
+			Position = UDim2.fromOffset(0, top + titleSize - 3),
+			Size = UDim2.new(1, -56, 0, descriptionSize),
+		})
+	end
+
+	local _, show = makeSwitch(row, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+	})
+
+	local shown = nil
+
+	---Show the current state. Returns true when it changed.
+	---@return boolean
+	local function paint()
+		local enabled = Library.toggles[key] == true
+
+		if enabled == shown then
+			return false
+		end
+
+		show(enabled, shown ~= nil)
+		shown = enabled
+
+		return true
+	end
+
+	if callback then
+		watchToggle(key, callback)
+	end
+
+	addPress(row, 0.99)
+	row.MouseButton1Click:Connect(function()
+		setToggle(key, not Library.toggles[key])
+	end)
+
+	keyPaints[key] = keyPaints[key] or {}
+	table.insert(keyPaints[key], paint)
+	paint()
+	searchRows[#searchRows + 1] = {
+		page = self.page,
+		text = string.lower(title .. " " .. (description or "")),
+		frame = row,
+	}
+
+	return row
+end
+
+---Add a compact switch row, like the design's quick switches. It shares its value with any other row for the key.
+---@param key string
+---@param title string
+---@return TextButton
+function Card:AddSwitch(key, title)
+	if Library.toggles[key] == nil then
+		Library.toggles[key] = false
+	end
+
+	local row = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(self),
+		Size = UDim2.new(1, 0, 0, 32),
+		Text = "",
+		Parent = self.body,
+	})
+
+	local label = text(row, title, 14, "body", THEME.text, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.new(1, -56, 0, textSize("body", 14)),
+	})
+
+	local _, show = makeSwitch(row, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, 0, 0.5, 0),
+	})
+
+	local shown = nil
+
+	---Show the current state. Returns true when it changed.
+	---@return boolean
+	local function paint()
+		local enabled = Library.toggles[key] == true
+
+		if enabled == shown then
+			return false
+		end
+
+		show(enabled, shown ~= nil)
+		fadeColor(label, "TextColor3", enabled and THEME.text or THEME.soft, shown ~= nil and 0.2 or 0)
+		shown = enabled
+
+		return true
+	end
+
+	addPress(row, 0.99)
+	row.MouseButton1Click:Connect(function()
+		setToggle(key, not Library.toggles[key])
+	end)
+
+	keyPaints[key] = keyPaints[key] or {}
+	table.insert(keyPaints[key], paint)
+	paint()
+
+	return row
+end
+
+---Add a whole-number slider in an inset box. Read it from Library.settings[key].
+---@param key string
+---@param title string
+---@param range number[]
+---@param suffix string?
+---@param default number?
+---@param callback function?
+---@param options table? showWhen = a toggle key, ticks = labels spread under the track
+---@return Frame
+function Card:AddSlider(key, title, range, suffix, default, callback, options)
+	options = options or {}
+
+	if type(Library.settings[key]) ~= "number" then
+		Library.settings[key] = default or range[1]
+	end
+
+	rules[key] = { kind = "slider", range = range }
+
+	local inner = addBlock(self, { showWhen = options.showWhen, top = 2 })
+	local ticks = options.ticks
+	local labelSize = textSize("body", 13)
+	local tickSize = textSize("mono", 11)
+	local trackTop = 12 + labelSize + 6
+	local height = trackTop + 18 + (ticks and 6 + tickSize or 0) + 12
+	local box = create("Frame", {
+		BackgroundColor3 = THEME.inset,
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = inner,
+	})
+
+	style(box, 10, THEME.divider)
+	text(box, title, 13, "body", THEME.soft, {
+		Position = UDim2.fromOffset(14, 12),
+		Size = UDim2.new(1, -150, 0, labelSize),
+	})
+
+	local value = nil
+
+	if options.input then
+		-- A typeable value box, for numbers too fine to hit by dragging.
+		local valueSize = textSize("monoBold", 14)
+
+		value = create("TextBox", {
+			AnchorPoint = Vector2.new(1, 0),
+			BackgroundColor3 = THEME.deep,
+			ClearTextOnFocus = false,
+			FontFace = FONTS.monoBold,
+			Position = UDim2.new(1, -10, 0, 7),
+			Size = UDim2.new(0, 110, 0, labelSize + 10),
+			Text = "",
+			TextColor3 = THEME.text,
+			TextSize = valueSize,
+			TextXAlignment = Enum.TextXAlignment.Right,
+			Parent = box,
+		})
+
+		baseTextSizes[value] = math.floor(14 * BASE_FACTORS.monoBold + 0.5)
+		style(value, 7, THEME.buttonEdge)
+		pad(value, 0, 8)
+	else
+		value = text(box, "", 14, "monoBold", THEME.text, {
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -14, 0, 12),
+			Size = UDim2.new(0, 140, 0, labelSize),
+			TextXAlignment = Enum.TextXAlignment.Right,
+		})
+	end
+
+	local area = create("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(14, trackTop),
+		Size = UDim2.new(1, -28, 0, 18),
+		Parent = box,
+	})
+
+	local track = create("Frame", {
+		BackgroundColor3 = THEME.track,
+		Position = UDim2.fromOffset(0, 7),
+		Size = UDim2.new(1, 0, 0, 4),
+		Parent = area,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 2), Parent = track })
+
+	local fill = create("Frame", {
+		BackgroundColor3 = THEME.accent,
+		Size = UDim2.fromScale(0, 1),
+		Parent = track,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 2), Parent = fill })
+
+	local knob = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = THEME.text,
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(12, 12),
+		Parent = track,
+	})
+
+	pill(knob)
+	create("UIStroke", { Color = THEME.accent, Thickness = 3, Parent = knob })
+
+	if ticks then
+		local count = #ticks
+
+		for index, tick in ipairs(ticks) do
+			local alpha = (index - 1) / math.max(count - 1, 1)
+
+			text(box, tick, 11, "mono", THEME.muted, {
+				AnchorPoint = Vector2.new(alpha, 0),
+				Position = UDim2.new(alpha, 14 - alpha * 28, 0, trackTop + 18 + 6),
+				Size = UDim2.new(0, 40, 0, tickSize),
+				TextXAlignment = index == 1 and Enum.TextXAlignment.Left
+					or index == count and Enum.TextXAlignment.Right
+					or Enum.TextXAlignment.Center,
+			})
+		end
+	end
+
+	local shown = nil
+
+	---Show the current value.
+	local function paint()
+		local current = Library.settings[key]
+
+		if current == shown then
+			return
+		end
+
+		local alpha = math.clamp((current - range[1]) / math.max(range[2] - range[1], 1), 0, 1)
+
+		shown = current
+
+		if not (value:IsA("TextBox") and value:IsFocused()) then
+			value.Text = suffix and string.format("%d %s", current, suffix) or tostring(current)
+		end
+
+		tween(fill, { Size = UDim2.fromScale(alpha, 1) }, 0.12)
+		tween(knob, { Position = UDim2.fromScale(alpha, 0.5) }, 0.12)
+	end
+
+	---Set the value from a pointer position.
+	---@param x number
+	local function setFromPointer(x)
+		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		local new = math.floor(range[1] + (range[2] - range[1]) * alpha + 0.5)
+
+		if new ~= Library.settings[key] then
+			Library.settings[key] = new
+			paint()
+			safeCall(key, callback, new)
+		end
+	end
+
+	if value:IsA("TextBox") then
+		value.Focused:Connect(function()
+			value.Text = tostring(Library.settings[key])
+		end)
+
+		value.FocusLost:Connect(function()
+			local typed = tonumber(string.match(value.Text, "%-?%d+"))
+
+			shown = nil
+
+			if typed then
+				local new = math.clamp(math.floor(typed), range[1], range[2])
+
+				if new ~= Library.settings[key] then
+					Library.settings[key] = new
+					safeCall(key, callback, new)
+				end
+			end
+
+			paint()
+		end)
+	end
+
+	local hit = create("TextButton", {
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0, -6, 0, -6),
+		Size = UDim2.new(1, 12, 1, 12),
+		Text = "",
+		Parent = area,
+	})
+
+	hit.InputBegan:Connect(function(input)
+		if not isPress(input) or pointer.drag then
+			return
+		end
+
+		tween(knob, { Size = UDim2.fromOffset(16, 16) }, 0.22, Enum.EasingStyle.Back)
+		setFromPointer(input.Position.X)
+
+		pointer.drag = {
+			move = function(position)
+				setFromPointer(position.X)
+			end,
+			finish = function()
+				tween(knob, { Size = UDim2.fromOffset(12, 12) }, 0.22, Enum.EasingStyle.Back)
+			end,
+		}
+	end)
+
+	paint()
+	paints[#paints + 1] = paint
+	searchRows[#searchRows + 1] = { page = self.page, text = string.lower(title), frame = box }
+
+	return box
+end
+
+---Add option chips, optionally split into tabs. Read each tab from Library.settings[tab.key].
+---@param tabs table[] each { name, key, choices, defaults, colors, single, callback }
+---@param options table? actions = Select all and Clear buttons, columns, showWhen
+function Card:AddChips(tabs, options)
+	options = options or {}
+
+	for _, tab in ipairs(tabs) do
+		if tab.single then
+			if not table.find(tab.choices, Library.settings[tab.key]) then
+				Library.settings[tab.key] = tab.defaults or tab.choices[1]
+			end
+
+			rules[tab.key] = { kind = "single", options = tab.choices }
+		else
+			if type(Library.settings[tab.key]) ~= "table" then
+				Library.settings[tab.key] = tab.defaults or {}
+			end
+
+			rules[tab.key] = { kind = "multi", options = tab.choices }
+		end
+	end
+
+	local inner = addBlock(self, { gap = options.gap or 12, showWhen = options.showWhen })
+	local active = math.clamp(options.startTab or 1, 1, #tabs)
+	local segmented = nil
+	local tabPaints = {}
+	local paintSummary = nil
+
+	-- With a label, the chips fold away behind a dropdown button that shows a summary.
+	if options.label then
+		local header = create("TextButton", {
+			AutoButtonColor = false,
+			BackgroundColor3 = THEME.inset,
+			LayoutOrder = 0,
+			Size = UDim2.new(1, 0, 0, 44),
+			Text = "",
+			Parent = inner,
+		})
+
+		local headerStroke = style(header, 9, THEME.edge)
+
+		text(header, options.label, 14, "body", THEME.text, {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 14, 0.5, 0),
+			Size = UDim2.new(0.55, -14, 0, textSize("body", 14)),
+		})
+
+		local summary = text(header, "", 13, "body", THEME.muted, {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -40, 0.5, 0),
+			Size = UDim2.new(0.45, -40, 0, textSize("body", 13)),
+			TextXAlignment = Enum.TextXAlignment.Right,
+		})
+
+		local chevron = icon(header, "chevron-down", 16, THEME.muted, {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -14, 0.5, 0),
+		})
+
+		local body = create("Frame", {
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			LayoutOrder = 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			Visible = options.open == true,
+			Parent = inner,
+		})
+
+		list(body, options.gap or 12)
+		addPress(header, 0.99)
+
+		---Show or hide the chips.
+		---@param open boolean
+		local function setOpen(open)
+			body.Visible = open
+			tween(chevron, { Rotation = open and 180 or 0 }, 0.18)
+			fadeColor(headerStroke, "Color", open and THEME.edgeStrong or THEME.edge, 0.18)
+		end
+
+		header.MouseButton1Click:Connect(function()
+			setOpen(not body.Visible)
+		end)
+
+		paintSummary = function()
+			local value
+
+			if options.summary then
+				value = options.summary()
+			else
+				local picked = 0
+
+				for _, tab in ipairs(tabs) do
+					if tab.single then
+						value = tostring(Library.settings[tab.key])
+					else
+						for _, option in ipairs(tab.choices) do
+							picked += Library.settings[tab.key][option] and 1 or 0
+						end
+					end
+				end
+
+				value = value or (picked == 0 and "None picked" or string.format("%d picked", picked))
+			end
+
+			setText(summary, value or "")
+		end
+
+		inner = body
+	end
+
+	---Count picked options in a tab.
+	---@param tab table
+	---@return number
+	local function countPicked(tab)
+		if tab.single then
+			return 1
+		end
+
+		local picked = 0
+
+		for _, option in ipairs(tab.choices) do
+			picked += Library.settings[tab.key][option] and 1 or 0
+		end
+
+		return picked
+	end
+
+	if #tabs > 1 then
+		segmented = makeSegmented(inner, #tabs, function(index)
+			return index == active
+		end, function(index)
+			active = index
+
+			for other, tab in ipairs(tabs) do
+				tab.grid.Visible = other == index
+			end
+		end, function(index, selected)
+			local tab = tabs[index]
+
+			return string.format(
+				'%s <font family="rbxasset://fonts/families/RobotoMono.json"%s>%d</font>',
+				tab.name,
+				selected and string.format(' color="%s"', hexOf(THEME.accent)) or "",
+				countPicked(tab)
+			)
+		end)
+
+		segmented.frame.LayoutOrder = 1
+	end
+
+	local columns = options.columns or 2
+
+	---Create the chips of one tab, in its grid.
+	---@param index number
+	---@param tab table
+	local function buildChips(index, tab)
+		local grid = tab.grid
+
+		for order, option in ipairs(tab.choices) do
+			local chip = create("TextButton", {
+				AutoButtonColor = false,
+				BackgroundColor3 = THEME.inset,
+				BackgroundTransparency = 1,
+				LayoutOrder = order,
+				Text = "",
+				Parent = grid,
+			})
+
+			local stroke = style(chip, 9, THEME.edge)
+			local color = tab.colors and tab.colors[option]
+			local dot = create("Frame", {
+				AnchorPoint = Vector2.new(0, 0.5),
+				BackgroundColor3 = color or THEME.muted,
+				Position = UDim2.new(0, 12, 0.5, 0),
+				Size = UDim2.fromOffset(10, 10),
+				Parent = chip,
+			})
+
+			pill(dot)
+
+			local name = text(chip, option, 13, "body", THEME.muted, {
+				AnchorPoint = Vector2.new(0, 0.5),
+				Position = UDim2.new(0, 31, 0.5, 0),
+				Size = UDim2.new(1, -60, 0, textSize("body", 13)),
+			})
+
+			-- A preview font shows the option in itself and keeps it through font changes.
+			if tab.fonts and tab.fonts[option] then
+				local preview = tab.fonts[option]
+
+				name.FontFace = preview
+				name:SetAttribute(FIXED_FONT_ATTRIBUTE, true)
+
+				-- Measuring yields, so each preview is sized to the design font's width in the background.
+				task.spawn(function()
+					local designFamily = fontFamily("Titillium") or preview.Family
+					local ratio = math.clamp(
+						fontWidth(designFamily) / fontWidth(preview.Family),
+						FONT_WIDTH_CLAMP[1],
+						FONT_WIDTH_CLAMP[2]
+					)
+
+					baseTextSizes[name] = math.floor(13 * BASE_FACTORS.body * ratio + 0.5)
+					name.TextSize = math.max(1, math.floor(baseTextSizes[name] * appliedTextScale + 0.5))
+				end)
+			end
+
+			local check = icon(chip, "check", 14, THEME.accent, {
+				AnchorPoint = Vector2.new(1, 0.5),
+				ImageTransparency = 1,
+				Position = UDim2.new(1, -12, 0.5, 0),
+			})
+
+			local checkScale = create("UIScale", { Scale = 0.6, Parent = check })
+			local shown = nil
+
+			addPress(chip, 0.97)
+
+			---Show whether the option is picked.
+			local function paint()
+				local selected
+
+				if tab.single then
+					selected = Library.settings[tab.key] == option
+				else
+					selected = Library.settings[tab.key][option] == true
+				end
+
+				if selected == shown then
+					return
+				end
+
+				local animate = shown ~= nil
+
+				shown = selected
+				tween(chip, { BackgroundTransparency = selected and 0 or 1 }, animate and 0.18 or 0)
+				fadeColor(stroke, "Color", selected and THEME.edgeStrong or THEME.edge, animate and 0.18 or 0)
+				fadeColor(name, "TextColor3", selected and THEME.text or THEME.muted, animate and 0.18 or 0)
+				tween(check, { ImageTransparency = selected and 0 or 1 }, animate and 0.16 or 0)
+				tween(checkScale, { Scale = selected and 1 or 0.6 }, animate and 0.3 or 0, Enum.EasingStyle.Back)
+			end
+
+			table.insert(tabPaints[index], paint)
+
+			chip.MouseButton1Click:Connect(function()
+				if tab.single then
+					Library.settings[tab.key] = option
+				else
+					local selection = Library.settings[tab.key]
+
+					selection[option] = not selection[option] or nil
+				end
+
+				for _, repaint in ipairs(tabPaints[index]) do
+					repaint()
+				end
+
+				if segmented then
+					segmented.paint()
+				end
+
+				if paintSummary then
+					paintSummary()
+				end
+
+				safeCall(tab.key, tab.callback, Library.settings[tab.key])
+			end)
+		end
+	end
+
+	for index, tab in ipairs(tabs) do
+		local grid = create("Frame", {
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			LayoutOrder = index + 1,
+			Size = UDim2.new(1, 0, 0, 0),
+			Visible = index == active,
+			Parent = inner,
+		})
+
+		create("UIGridLayout", {
+			CellPadding = UDim2.fromOffset(8, 8),
+			CellSize = UDim2.new(1 / columns, -8 * (columns - 1) / columns, 0, 40),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+			Parent = grid,
+		})
+
+		tab.grid = grid
+		tabPaints[index] = {}
+		buildChips(index, tab)
+	end
+
+	if options.actions then
+		local actions = create("Frame", {
+			BackgroundTransparency = 1,
+			LayoutOrder = #tabs + 2,
+			Size = UDim2.new(1, 0, 0, 34),
+			Parent = inner,
+		})
+
+		list(actions, 8, true).HorizontalFlex = Enum.UIFlexAlignment.Fill
+
+		---Pick or clear every option in the open tab.
+		---@param picked boolean
+		local function setAll(picked)
+			local tab = tabs[active]
+
+			if tab.single then
+				return
+			end
+
+			local selection = {}
+
+			for _, option in ipairs(tab.choices) do
+				selection[option] = picked or nil
+			end
+
+			Library.settings[tab.key] = selection
+
+			for _, repaint in ipairs(tabPaints[active]) do
+				repaint()
+			end
+
+			if segmented then
+				segmented.paint()
+			end
+
+			if paintSummary then
+				paintSummary()
+			end
+
+			safeCall(tab.key, tab.callback, selection)
+		end
+
+		makeButton(actions, "Select all", "ghost", function()
+			setAll(true)
+		end).LayoutOrder = 1
+		makeButton(actions, "Clear", "ghost", function()
+			setAll(false)
+		end).LayoutOrder = 2
+	end
+
+	paints[#paints + 1] = function()
+		for _, group in ipairs(tabPaints) do
+			for _, paint in ipairs(group) do
+				paint()
+			end
+		end
+
+		if segmented then
+			segmented.paint()
+		end
+
+		if paintSummary then
+			paintSummary()
+		end
+	end
+
+	local repaintAll = paints[#paints]
+
+	repaintAll()
+
+	local handle = {}
+
+	---Swap the options of one tab (the first by default), keeping the picks that are still offered.
+	---@param choices string[]
+	---@param tabIndex number?
+	function handle:SetChoices(choices, tabIndex)
+		local index = tabIndex or 1
+		local tab = tabs[index]
+
+		if not tab then
+			return
+		end
+
+		for _, child in ipairs(tab.grid:GetChildren()) do
+			if child:IsA("GuiButton") then
+				child:Destroy()
+			end
+		end
+
+		tab.choices = table.clone(choices)
+		rules[tab.key].options = tab.choices
+
+		if tab.single then
+			if not table.find(tab.choices, Library.settings[tab.key]) then
+				Library.settings[tab.key] = tab.choices[1]
+			end
+		elseif type(Library.settings[tab.key]) == "table" then
+			for option in pairs(Library.settings[tab.key]) do
+				if not table.find(tab.choices, option) then
+					Library.settings[tab.key][option] = nil
+				end
+			end
+		end
+
+		tabPaints[index] = {}
+		buildChips(index, tab)
+		repaintAll()
+	end
+
+	return handle
+end
+
+---Add a list of options as chips. Kept for scripts written for the dropdown API.
+---@param key string
+---@param title string
+---@param choices string[]
+---@param defaults any a table of picked options, or one option when single
+---@param callback function?
+---@param options table? single, colors, showWhen, actions
+function Card:AddDropdown(key, title, choices, defaults, callback, options)
+	options = options or {}
+	self:AddChips({
+		{
+			name = title,
+			key = key,
+			choices = choices,
+			defaults = defaults,
+			colors = options.colors,
+			single = options.single,
+			callback = callback,
+		},
+	}, { showWhen = options.showWhen, actions = not options.single and options.actions })
+end
+
+---Add a segmented pick-one control. Read it from Library.settings[key].
+---@param key string
+---@param title string?
+---@param choices string[]
+---@param default string?
+---@param callback function?
+---@return table
+function Card:AddSegmented(key, title, choices, default, callback)
+	if not table.find(choices, Library.settings[key]) then
+		Library.settings[key] = default or choices[1]
+	end
+
+	rules[key] = { kind = "single", options = choices }
+
+	local inner = addBlock(self)
+
+	if title then
+		text(inner, title, 13, "body", THEME.soft)
+	end
+
+	local segmented = makeSegmented(inner, #choices, function(index)
+		return Library.settings[key] == choices[index]
+	end, function(index)
+		Library.settings[key] = choices[index]
+		safeCall(key, callback, choices[index])
+	end, function(index)
+		return choices[index]
+	end)
+
+	segmented.frame.LayoutOrder = 2
+	paints[#paints + 1] = segmented.paint
+
+	return segmented
+end
+
+---Add a full-width button. Kind can be "ghost", "text", "primary", "danger", "dangerSolid" or "dangerSoft".
+---@param label string
+---@param callback function
+---@param kind string?
+---@return TextButton
+function Card:AddButton(label, callback, kind)
+	return makeButton(addBlock(self), label, kind, callback)
+end
+
+---Add a row of buttons that share the width.
+---@return table
+function Card:AddButtonRow()
+	local frame = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 34),
+		Parent = addBlock(self),
+	})
+
+	list(frame, 8, true).HorizontalFlex = Enum.UIFlexAlignment.Fill
+
+	return setmetatable({ frame = frame, count = 0 }, ButtonRow)
+end
+
+---Add a button to the row.
+---@param label string
+---@param callback function
+---@param kind string?
+---@return TextButton
+function ButtonRow:AddButton(label, callback, kind)
+	self.count += 1
+
+	local button = makeButton(self.frame, label, kind, callback)
+
+	button.LayoutOrder = self.count
+
+	return button
+end
+
+---Add a text input.
+---@param placeholder string
+---@return TextBox
+function Card:AddInput(placeholder)
+	local input = create("TextBox", {
+		BackgroundColor3 = THEME.deep,
+		ClearTextOnFocus = false,
+		FontFace = FONTS.body,
+		PlaceholderColor3 = THEME.muted,
+		PlaceholderText = placeholder,
+		Size = UDim2.new(1, 0, 0, 36),
+		Text = "",
+		TextColor3 = THEME.text,
+		TextSize = textSize("body", 13),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		-- Long values (webhook URLs) stay inside the box: cut with "..." until it is clicked.
+		ClipsDescendants = true,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Parent = addBlock(self),
+	})
+
+	local stroke = style(input, 9, THEME.buttonEdge)
+
+	pad(input, 0, 12)
+
+	input.Focused:Connect(function()
+		input.TextTruncate = Enum.TextTruncate.None
+		fadeColor(stroke, "Color", THEME.accentEdge)
+	end)
+
+	input.FocusLost:Connect(function()
+		input.TextTruncate = Enum.TextTruncate.AtEnd
+		fadeColor(stroke, "Color", THEME.buttonEdge)
+	end)
+
+	return input
+end
+
+---Add wrapped text. Update it with Library.setText.
+---@param value string
+---@return TextLabel
+function Card:AddLabel(value)
+	return text(addBlock(self), value, 13, "body", THEME.soft, {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Size = UDim2.new(1, 0, 0, 0),
+		TextTruncate = Enum.TextTruncate.None,
+		TextWrapped = true,
+	})
+end
+
+---Add a line of text. Options: size, color (a token), kind, align, rich, top.
+---@param value string
+---@param options table?
+---@return TextLabel
+function Card:AddText(value, options)
+	options = options or {}
+
+	return text(
+		addBlock(self, { top = options.top }),
+		value,
+		options.size or 13,
+		options.kind or "body",
+		options.color or THEME.soft,
+		{
+			RichText = options.rich == true,
+			TextXAlignment = options.align == "center" and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left,
+		}
+	)
+end
+
+---Add a tinted note with an icon, such as a warning about what is never sold.
+---@param value string
+---@param iconName string?
+---@return TextLabel
+function Card:AddNote(value, iconName)
+	local note = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = THEME.accentBg,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = addBlock(self),
+	})
+
+	style(note, 9, THEME.accentEdge)
+	pad(note, 8, 10)
+	list(note, 8, true)
+	icon(note, iconName or "lock", 14, THEME.accent, { LayoutOrder = 1 })
+
+	return text(note, value, 12, "body", THEME.accentText, {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		LayoutOrder = 2,
+		Size = UDim2.new(1, -22, 0, 0),
+		TextTruncate = Enum.TextTruncate.None,
+		TextWrapped = true,
+	})
+end
+
+---Add a large display title, like a zone name.
+---@param value string
+---@param size number? design size, 24 by default
+---@param color string? a theme token
+---@return TextLabel
+function Card:AddValue(value, size, color)
+	return text(addBlock(self, { gap = 0 }), value, size or 24, "display", color or THEME.text)
+end
+
+---Add a name and value row. Returns the value label.
+---@param name string
+---@param color string? value color token
+---@param mono boolean? false for plain text values
+---@return TextLabel
+function Card:AddStat(name, color, mono)
+	local row = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, textSize("body", 13)),
+		Parent = addBlock(self, { gap = 0 }),
+	})
+
+	text(row, name, 13, "body", THEME.soft, { Size = UDim2.new(0.5, 0, 1, 0) })
+
+	return text(row, "—", 13, mono == false and "body" or "mono", color or THEME.text, {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		RichText = true,
+		Size = UDim2.new(0.5, 0, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+end
+
+---Add a progress row: a name and value with a bar under it. Returns the value label and the bar fill.
+---@param name string
+---@return TextLabel, Frame
+function Card:AddProgress(name)
+	local inner = addBlock(self, { gap = 6 })
+	local row = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, textSize("body", 13)),
+		Parent = inner,
+	})
+
+	text(row, name, 13, "body", THEME.soft, { Size = UDim2.new(0.5, 0, 1, 0) })
+
+	local value = text(row, "—", 13, "mono", THEME.text, {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0.5, 0, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+
+	local track = create("Frame", {
+		BackgroundColor3 = THEME.edge,
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 6),
+		Parent = inner,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = track })
+
+	local fill = create("Frame", {
+		BackgroundColor3 = THEME.accent,
+		Size = UDim2.fromScale(0, 1),
+		Parent = track,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = fill })
+
+	return value, fill
+end
+
+---Add a thin progress bar. Returns the fill for Library.setBar.
+---@return Frame
+function Card:AddBar()
+	local track = create("Frame", {
+		BackgroundColor3 = THEME.edge,
+		Size = UDim2.new(1, 0, 0, 6),
+		Parent = addBlock(self),
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = track })
+
+	local fill = create("Frame", {
+		BackgroundColor3 = THEME.accent,
+		Size = UDim2.fromScale(0, 1),
+		Parent = track,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = fill })
+
+	return fill
+end
+
+---Add the headline block: a title, a big number, a rate line, a bar chart, and stats down the right side.
+---Use it on a card made with header = false. Returns value, rate (rich text), stats and SetBars.
+---@param stats string[] names for the right-side stats
+---@param barCount number?
+---@return table
+function Card:AddHero(stats, barCount)
+	barCount = barCount or 12
+
+	local height = (self.minHeight or 188) - self.paddingValues[1] * 2 - 2
+	local hero = create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(self),
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = self.body,
+	})
+
+	local left = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, -168, 1, 0),
+		Parent = hero,
+	})
+
+	local titleSize = textSize("medium", 10)
+	local title = text(left, caps(self.title), 10, "medium", THEME.muted, { Size = UDim2.new(1, 0, 0, titleSize) })
+	local valueTop = titleSize + 4
+	local value = text(left, "—", 34, "monoBold", THEME.text, {
+		Position = UDim2.fromOffset(0, valueTop),
+		Size = UDim2.new(1, 0, 0, 38),
+	})
+
+	local rateSize = textSize("body", 13)
+	local rateTop = valueTop + 38
+	local rate = text(left, "", 13, "body", THEME.accentText, {
+		Position = UDim2.fromOffset(0, rateTop),
+		RichText = true,
+		Size = UDim2.new(1, 0, 0, rateSize),
+	})
+
+	local chartTop = rateTop + rateSize + 10
+	local chart = create("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(0, chartTop),
+		Size = UDim2.new(1, 0, 1, -chartTop),
+		Parent = left,
+	})
+
+	local layout = list(chart, 5, true)
+
+	layout.VerticalAlignment = Enum.VerticalAlignment.Bottom
+	layout.HorizontalFlex = Enum.UIFlexAlignment.Fill
+
+	local bars = {}
+
+	for index = 1, barCount do
+		local bar = create("Frame", {
+			BackgroundColor3 = index == barCount and THEME.accent
+				or index == barCount - 1 and THEME.accentMid
+				or THEME.accentDim,
+			LayoutOrder = index,
+			Size = UDim2.new(0, 4, 0.1, 0),
+			Parent = chart,
+		})
+
+		create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = bar })
+		bars[index] = bar
+	end
+
+	local right = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0),
+		BackgroundTransparency = 1,
+		Position = UDim2.fromScale(1, 0),
+		Size = UDim2.new(0, 150, 1, 0),
+		Parent = hero,
+	})
+
+	create("Frame", {
+		BackgroundColor3 = THEME.edge,
+		Size = UDim2.new(0, 1, 1, 0),
+		Parent = right,
+	})
+
+	local statLabels = {}
+	local labelSize, valueSize = textSize("body", 12), textSize("mono", 16)
+	local blockHeight = labelSize + valueSize - 2
+
+	for index, name in ipairs(stats) do
+		local alpha = (index - 1) / math.max(#stats - 1, 1)
+		local block = create("Frame", {
+			AnchorPoint = Vector2.new(0, alpha),
+			BackgroundTransparency = 1,
+			Position = UDim2.new(0, 17, alpha, 0),
+			Size = UDim2.new(1, -17, 0, blockHeight),
+			Parent = right,
+		})
+
+		text(block, name, 12, "body", THEME.muted, { Size = UDim2.new(1, 0, 0, labelSize) })
+		statLabels[index] = text(block, "—", 16, "mono", THEME.text, {
+			Position = UDim2.fromOffset(0, labelSize - 2),
+			Size = UDim2.new(1, 0, 0, valueSize),
+		})
+	end
+
+	self:AddHandle(title)
+
+	local shownBars = {}
+	local heroObject = { value = value, rate = rate, stats = statLabels }
+
+	---Show the latest amounts as bars, scaled to the largest.
+	---@param values number[]
+	function heroObject:SetBars(values)
+		local highest = 0
+
+		for _, amount in ipairs(values) do
+			highest = math.max(highest, amount)
+		end
+
+		for index, bar in ipairs(bars) do
+			local amount = values[#values - barCount + index] or 0
+			local alpha = highest > 0 and math.max(amount / highest, 0.06) or 0.06
+
+			if math.abs(alpha - (shownBars[index] or -1)) > 0.005 then
+				shownBars[index] = alpha
+				tween(bar, { Size = UDim2.new(0, 4, alpha, 0) }, 0.5)
+			end
+		end
+	end
+
+	return heroObject
+end
+
+---Add a grid of tiles, like the crew pads. Each tile has :Set({ id, badge, badgeColor, badgeInk, name, sub, strong }).
+---@param count number
+---@param columns number?
+---@return table[]
+function Card:AddTiles(count, columns)
+	columns = columns or 4
+
+	local grid = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = addBlock(self),
+	})
+
+	local idSize, nameSize, subSize = textSize("bold", 11), textSize("medium", 14), textSize("body", 12)
+	local tileHeight = 8 + idSize + nameSize + subSize + 2
+
+	create("UIGridLayout", {
+		CellPadding = UDim2.fromOffset(8, 8),
+		CellSize = UDim2.new(1 / columns, -8 * (columns - 1) / columns, 0, tileHeight),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Parent = grid,
+	})
+
+	local tiles = {}
+
+	for index = 1, count do
+		local frame = create("Frame", {
+			BackgroundColor3 = THEME.inset,
+			LayoutOrder = index,
+			Parent = grid,
+		})
+
+		local stroke = style(frame, 9, THEME.edge)
+		local id = text(frame, "", 11, "mono", THEME.muted, {
+			Position = UDim2.fromOffset(10, 6),
+			Size = UDim2.new(0, 40, 0, idSize),
+		})
+
+		local badge = create("Frame", {
+			AnchorPoint = Vector2.new(1, 0),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			Position = UDim2.new(1, -10, 0, 8),
+			Size = UDim2.fromOffset(0, idSize - 2),
+			Parent = frame,
+		})
+
+		create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = badge })
+
+		local badgeStroke = create("UIStroke", { Color = THEME.buttonEdge, Parent = badge })
+
+		badgeStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+		local badgeText = text(badge, "", 11, "bold", THEME.muted, {
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.None,
+		})
+
+		pad(badge, 0, 6)
+
+		local name = text(frame, "", 14, "medium", THEME.text, {
+			Position = UDim2.fromOffset(10, 6 + idSize),
+			Size = UDim2.new(1, -20, 0, nameSize),
+		})
+
+		local sub = text(frame, "", 12, "body", THEME.muted, {
+			Position = UDim2.fromOffset(10, 4 + idSize + nameSize),
+			Size = UDim2.new(1, -20, 0, subSize),
+		})
+
+		local tile = { frame = frame }
+
+		---Fill the tile. badgeColor fills the badge; without it the badge is an outline.
+		---@param data table
+		function tile:Set(data)
+			setText(id, data.id or "")
+			setText(name, data.name or "")
+			setText(sub, data.sub or "")
+			setText(badgeText, data.badge or "")
+			badge.Visible = data.badge ~= nil and data.badge ~= ""
+			setColor(stroke, "Color", data.strong and THEME.edgeStrong or THEME.edge)
+
+			if data.badgeColor then
+				badge.BackgroundTransparency = 0
+				setRawColor(badge, "BackgroundColor3", data.badgeColor)
+				badgeStroke.Transparency = 1
+				badgeText.FontFace = FONTS.bold
+				setRawColor(badgeText, "TextColor3", data.badgeInk or Color3.fromHex("1A1D22"))
+			else
+				badge.BackgroundTransparency = 1
+				badgeStroke.Transparency = 0
+				badgeText.FontFace = FONTS.body
+				setColor(badgeText, "TextColor3", THEME.muted)
+			end
+		end
+
+		tiles[index] = tile
+	end
+
+	return tiles
+end
+
+---Add a feed of timed lines, newest first. Set it with feed:Set({ { text, time, dot, dim } }).
+---@param count number
+---@return table
+function Card:AddFeed(count)
+	local inner = addBlock(self, { gap = 8 })
+	local lineSize = textSize("body", 13)
+	local rows = {}
+
+	for index = 1, count do
+		local row = create("Frame", {
+			BackgroundTransparency = 1,
+			LayoutOrder = index,
+			Size = UDim2.new(1, 0, 0, lineSize - 2),
+			Visible = false,
+			Parent = inner,
+		})
+
+		local dot = create("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5),
+			BackgroundColor3 = THEME.muted,
+			Position = UDim2.fromScale(0, 0.5),
+			Size = UDim2.fromOffset(6, 6),
+			Parent = row,
+		})
+
+		pill(dot)
+
+		local label = text(row, "", 13, "body", THEME.text, {
+			Position = UDim2.fromOffset(16, -1),
+			Size = UDim2.new(1, -96, 0, lineSize),
+		})
+
+		local time = text(row, "", 12, "mono", THEME.muted, {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.fromScale(1, 0.5),
+			Size = UDim2.new(0, 80, 0, textSize("mono", 12)),
+			TextXAlignment = Enum.TextXAlignment.Right,
+		})
+
+		rows[index] = { frame = row, dot = dot, label = label, time = time }
+	end
+
+	local feed = {}
+
+	---Show entries. dot is a theme token, dim greys the text.
+	---@param entries table[]
+	function feed:Set(entries)
+		for index, row in ipairs(rows) do
+			local entry = entries[index]
+
+			row.frame.Visible = entry ~= nil
+
+			if entry then
+				setText(row.label, entry.text or "")
+				setText(row.time, entry.time or "")
+				setColor(row.dot, "BackgroundColor3", entry.dot or THEME.muted)
+				setColor(row.label, "TextColor3", entry.dim and THEME.soft or THEME.text)
+			end
+		end
+	end
+
+	return feed
+end
+
+---Add empty space.
+---@param height number
+function Card:AddSpace(height)
+	create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(self),
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = self.body,
+	})
+end
+
+---Add a frame for custom content.
+---@param height number
+---@return Frame
+function Card:AddFrame(height)
+	return create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = addBlock(self),
+	})
+end
+
+---Show a small outlined badge at the right of the card's header, like "Z5".
+---@param value string
+function Card:SetBadge(value)
+	if not self.badge then
+		self.badge = create("Frame", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			AutomaticSize = Enum.AutomaticSize.X,
+			BackgroundTransparency = 1,
+			Position = UDim2.new(1, 0, 0.5, 0),
+			Size = UDim2.fromOffset(0, 21),
+			Parent = self.header,
+		})
+
+		create("UICorner", { CornerRadius = UDim.new(0, 6), Parent = self.badge })
+		create("UIStroke", { Color = THEME.accentEdge, Parent = self.badge }).ApplyStrokeMode =
+			Enum.ApplyStrokeMode.Border
+		pad(self.badge, 0, 7)
+		self.badgeText = text(self.badge, "", 12, "display", THEME.accent, {
+			AutomaticSize = Enum.AutomaticSize.X,
+			Size = UDim2.new(0, 0, 1, 0),
+			TextTruncate = Enum.TextTruncate.None,
+		})
+		self.header.Size = UDim2.new(1, 0, 0, 21)
+	end
+
+	setText(self.badgeText, value)
+end
+
+---Show a note at the right of the card's header. Rich text works; Library.hex gives theme colors.
+---@param value string
+function Card:SetNote(value)
+	if not self.noteLabel then
+		self.noteLabel = text(self.header, "", 12, "body", THEME.muted, {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, 0, 0.5, 0),
+			RichText = true,
+			Size = UDim2.new(0.6, 0, 0, textSize("body", 12)),
+			TextXAlignment = Enum.TextXAlignment.Right,
+		})
+	end
+
+	setText(self.noteLabel, value)
+end
+
+---Change the card's title.
+---@param value string
+function Card:SetTitle(value)
+	self.title = value
+	setText(self.titleLabel, caps(value))
+end
+
+---Make an element start a drag of this card, like its header does.
+---@param element GuiObject
+function Card:AddHandle(element)
+	element.Active = true
+	element.InputBegan:Connect(function(input)
+		if isPress(input) and not self.overButton then
+			trackPress(input, {
+				begin = function(position, start)
+					return beginCardDrag(self, position, start)
+				end,
+			})
+		end
+	end)
+end
+
+---Check whether this card can be seen right now, so updates can be skipped when it can't.
+---@return boolean
+function Card:IsVisible()
+	return isCardVisible(self)
+end
+
+---Float this card over the game.
+function Card:PopOut()
+	popOut(self)
+end
+
+---Put this card back in the window.
+function Card:Dock()
+	dock(self)
+end
+
+---Create a band of columns on a page. Weights set the column widths, such as { 7, 5 }.
+---@param weights number[]?
+---@return table
+function Page:AddRow(weights)
+	weights = weights or { 1, 1 }
+
+	local total = 0
+
+	for _, weight in ipairs(weights) do
+		total += weight
+	end
+
+	local frame = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = #self.rows + 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = self.holder,
+	})
+
+	list(frame, self.gap, true).VerticalAlignment = Enum.VerticalAlignment.Top
+
+	local row = setmetatable({ page = self, columns = {}, frame = frame }, Row)
+	local gapShare = self.gap * (#weights - 1)
+
+	for index, weight in ipairs(weights) do
+		local column = create("Frame", {
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			LayoutOrder = index,
+			Size = UDim2.new(weight / total, -gapShare * weight / total, 0, 0),
+			Parent = frame,
+		})
+
+		list(column, 0)
+		row.columns[index] = column
+	end
+
+	self.rows[#self.rows + 1] = row
+
+	return row
+end
+
+---List every column on the page, row by row.
+---@return Frame[]
+function Page:GetColumns()
+	local columns = {}
+
+	for _, row in ipairs(self.rows) do
+		for _, column in ipairs(row.columns) do
+			columns[#columns + 1] = column
+		end
+	end
+
+	return columns
+end
+
+---Add a card to the page's first row. Column 1 is the left.
+---@param title string
+---@param column number?
+---@param options table?
+---@return table
+function Page:AddCard(title, column, options)
+	self.defaultRow = self.defaultRow or self.rows[1] or self:AddRow({ 1, 1 })
+
+	return self.defaultRow:AddCard(title, column, options)
+end
+
+---Add a card to a column of this row. Drag its header to move it, or pop it out over the game.
+---@param title string
+---@param column number?
+---@param options table? id, header ("chrome", "quiet" or false), padding { vertical, horizontal }, gap, minHeight, tone
+---@return table
+function Row:AddCard(title, column, options)
+	options = options or {}
+
+	local page = self.page
+	local columnIndex = math.clamp(column or 1, 1, #self.columns)
+	local container = self.columns[columnIndex]
+	local headerMode = options.header
+
+	if headerMode == nil then
+		headerMode = page.title and "chrome" or "quiet"
+	end
+
+	local chrome = headerMode == "chrome"
+	local paddingValues = options.padding or { 14, 16 }
+	local gap = options.gap or (chrome and 4 or 10)
+	local danger = options.tone == "danger"
+	local slot = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = (#listSlots(container) + 1) * 2,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = container,
+	})
+
+	slot:SetAttribute("DeepVeinSlot", true)
+	pad(slot, 0, 0, page.gap, 0)
+
+	local frame = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = danger and THEME.dangerCard or THEME.card,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = slot,
+	})
+
+	glassy[frame] = 0
+	frame.BackgroundTransparency = getLook().glass
+
+	local stroke = style(frame, 12, danger and THEME.dangerEdge or THEME.edge)
+	local padding = pad(frame, paddingValues[1], paddingValues[2])
+
+	list(frame, gap)
+
+	local minSize = nil
+
+	if options.minHeight then
+		-- The minimum applies inside the padding, so the padding comes off first.
+		minSize = create("UISizeConstraint", {
+			MinSize = Vector2.new(0, options.minHeight - paddingValues[1] * 2),
+			Parent = frame,
+		})
+	end
+
+	-- A second minimum, set when the card stretches to the bottom of the page.
+	local stretch = minSize or create("UISizeConstraint", { Parent = frame })
+
+	local header = create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, chrome and 28 or textSize("medium", 10)),
+		Visible = headerMode ~= false,
+		Parent = frame,
+	})
+
+	local titleLabel = text(header, caps(title), 10, "medium", THEME.muted, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, chrome and 18 or 0, 0.5, 0),
+		Size = UDim2.new(1, chrome and -50 or -40, 0, textSize("medium", 10)),
+	})
+
+	local body = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = frame,
+	})
+
+	list(body, gap)
+
+	local card = setmetatable({
+		id = options.id or (page.name .. "/" .. title),
+		title = title,
+		page = page,
+		defaultRow = self,
+		defaultColumn = columnIndex,
+		slot = slot,
+		frame = frame,
+		stroke = stroke,
+		padding = padding,
+		paddingValues = paddingValues,
+		gap = gap,
+		header = header,
+		headerShown = headerMode ~= false,
+		titleLabel = titleLabel,
+		body = body,
+		minSize = minSize,
+		stretch = stretch,
+		minHeight = options.minHeight,
+		restBackground = danger and THEME.dangerCard or THEME.card,
+		restStroke = danger and THEME.dangerEdge or THEME.edge,
+		overlays = {},
+		toggleKeys = {},
+		order = 0,
+	}, Card)
+
+	cards[card.id] = card
+	slotCards[slot] = card
+	page.cards[#page.cards + 1] = card
+
+	-- The pop-out button and grip. Chrome cards show them in the header; quiet cards show them on hover.
+	local grip
+	local popButton
+
+	if chrome then
+		grip = drawGrip(header, { AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.fromScale(0, 0.5) })
+		popButton = iconButton(header, "external-link", {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, 6, 0.5, 0),
+		})
+	else
+		grip = drawGrip(slot, {
+			Position = UDim2.fromOffset(paddingValues[2] - 14, paddingValues[1] - 3),
+			ZIndex = 3,
+		})
+
+		for _, dot in ipairs(grip:GetChildren()) do
+			dot.BackgroundTransparency = 1
+		end
+
+		popButton = iconButton(slot, "external-link", {
+			AnchorPoint = Vector2.new(1, 0),
+			Position = UDim2.new(1, -6, 0, 6),
+			Visible = false,
+			ZIndex = 3,
+		})
+		card.overlays = { popButton }
+		card:AddHandle(grip)
+
+		local function showChrome(shown)
+			if card.pop then
+				return
+			end
+
+			setGripShown(grip, shown)
+			popButton.Visible = shown
+		end
+
+		frame.MouseEnter:Connect(function()
+			showChrome(true)
+		end)
+
+		frame.MouseLeave:Connect(function()
+			task.delay(0.05, function()
+				if not card.overButton then
+					showChrome(false)
+				end
+			end)
+		end)
+
+		popButton.MouseLeave:Connect(function()
+			task.delay(0.05, function()
+				if not card.overButton then
+					showChrome(false)
+				end
+			end)
+		end)
+	end
+
+	popButton.MouseEnter:Connect(function()
+		card.overButton = true
+	end)
+
+	popButton.MouseLeave:Connect(function()
+		card.overButton = false
+	end)
+
+	popButton.MouseButton1Click:Connect(function()
+		card.overButton = false
+
+		if card.pop then
+			dock(card)
+		else
+			popOut(card)
+		end
+	end)
+
+	card:AddHandle(header)
+	body:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+		stretchSoon(page)
+	end)
+
+	return card
+end
+
+---Add a button to the top right of the page, beside the title.
+---@param label string
+---@param kind string?
+---@param callback function
+---@return TextButton
+function Page:AddAction(label, kind, callback)
+	local button = makeButton(self.actions, label, kind or "dangerSoft", callback)
+
+	button.AutomaticSize = Enum.AutomaticSize.X
+	button.Size = UDim2.fromOffset(0, 34)
+	pad(button, 0, 14)
+
+	return button
+end
+
+---Change the line under the page title.
+---@param value string
+function Page:SetDescription(value)
+	self.description = value
+
+	if self.subtitle then
+		self.subtitle.Text = value
+	end
+
+	updateBadges()
+end
+
+---Get or create a rail section.
+---@param name string
+---@return Frame
+local function getSection(name)
+	if sections[name] then
+		return sections[name]
+	end
+
+	local first = #sectionList == 0
+	local section = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		LayoutOrder = #sectionList + 1,
+		Size = UDim2.new(1, 0, 0, 0),
+		Parent = ui.sectionHolder,
+	})
+
+	list(section, 0)
+
+	local labelTop = first and 6 or 10
+	local labelSize = textSize("medium", 10)
+	local labelFrame = create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = 0,
+		Size = UDim2.new(1, 0, 0, labelTop + labelSize + 4),
+		Parent = section,
+	})
+
+	text(labelFrame, caps(name), 10, "medium", THEME.muted, {
+		Position = UDim2.fromOffset(10, labelTop),
+		Size = UDim2.new(1, -20, 0, labelSize),
+	})
+
+	sections[name] = section
+	sectionList[#sectionList + 1] = section
+
+	return section
+end
+
+---Build a tab in the rail.
+---@param page table
+---@param parent Instance
+---@return table
+local function buildTab(page, parent)
+	local slot = create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = (#listSlots(parent) + 1) * 2,
+		Size = UDim2.new(1, 0, 0, TAB_HEIGHT + (page.pinned and 0 or TAB_GAP)),
+		Parent = parent,
+	})
+
+	if not page.pinned then
+		slot:SetAttribute("DeepVeinSlot", true)
+	end
+
+	local button = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundColor3 = THEME.inset,
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, TAB_HEIGHT),
+		Text = "",
+		Parent = slot,
+	})
+
+	style(button, 9)
+
+	local stroke = create("UIStroke", { Color = THEME.accentEdge, Transparency = 1, Parent = button })
+
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+	local tabIcon = icon(button, page.icon or "star", 16, THEME.soft, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 12, 0.5, 0),
+	})
+
+	local grip = nil
+
+	if not page.pinned then
+		grip = drawGrip(button, {
+			AnchorPoint = Vector2.new(1, 0.5),
+			Position = UDim2.new(1, -8, 0.5, 0),
+		})
+
+		for _, dot in ipairs(grip:GetChildren()) do
+			dot.BackgroundTransparency = 1
+		end
+	end
+
+	local name = text(button, page.name, 14, "body", THEME.soft, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 38, 0.5, 0),
+		Size = UDim2.new(1, -96, 0, textSize("body", 14)),
+	})
+
+	local badge = text(button, "", 11, "mono", THEME.accent, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.new(0, 48, 0, textSize("mono", 11)),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+
+	local tab = {
+		slot = slot,
+		button = button,
+		stroke = stroke,
+		icon = tabIcon,
+		name = name,
+		badge = badge,
+	}
+
+	button.MouseEnter:Connect(function()
+		if page ~= currentPage then
+			tween(button, { BackgroundTransparency = 0.3 }, 0.15)
+		end
+
+		if grip then
+			setGripShown(grip, true)
+			tween(badge, { TextTransparency = 1 }, 0.12)
+		end
+	end)
+
+	button.MouseLeave:Connect(function()
+		if page ~= currentPage and not (pointer.drag and pointer.drag.slot == slot) then
+			tween(button, { BackgroundTransparency = 1 }, 0.2)
+		end
+
+		if grip then
+			setGripShown(grip, false)
+			tween(badge, { TextTransparency = 0 }, 0.16)
+		end
+	end)
+
+	addPress(button, 0.97)
+
+	button.InputBegan:Connect(function(input)
+		if not isPress(input) then
+			return
+		end
+
+		trackPress(input, {
+			begin = function(position, start)
+				return beginTabDrag(page, position, start)
+			end,
+			click = function()
+				ui.search.Text = ""
+				showPage(page.name)
+			end,
+		})
+	end)
+
+	return tab
+end
+
+---Add a page with a tab in the rail. Drag the tab to reorder it inside its section.
+---@param name string
+---@param options table? icon, section, title (false hides the page title), description, gap, padding
+---@return table
+function Window:AddPage(name, options)
+	options = options or {}
+
+	local showTitle = options.title ~= false
+	local paddingValue = options.padding or PAGE_PADDING
+	local frame = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Visible = false,
+		Parent = ui.main,
+	})
+
+	local title, subtitle = nil, nil
+
+	if showTitle then
+		title = text(frame, name, 26, "display", THEME.text, {
+			Position = UDim2.fromOffset(paddingValue, paddingValue),
+			Size = UDim2.new(1, -320, 0, 29),
+		})
+		subtitle = text(frame, options.description or "", 13, "body", THEME.muted, {
+			Position = UDim2.fromOffset(paddingValue, paddingValue + 28),
+			Size = UDim2.new(1, -320, 0, textSize("body", 13)),
+		})
+	end
+
+	local actions = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0),
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, -paddingValue, 0, paddingValue + 14),
+		Size = UDim2.fromOffset(300, 34),
+		Parent = frame,
+	})
+
+	list(actions, 8, true).HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+	local contentTop = showTitle and paddingValue + PAGE_TITLE_HEIGHT or paddingValue
+	local scroller = create("ScrollingFrame", {
+		Active = true,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		CanvasSize = UDim2.new(),
+		Position = UDim2.new(0, 0, 0, contentTop),
+		ScrollBarImageColor3 = THEME.faint,
+		ScrollBarThickness = 3,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Size = UDim2.new(1, 0, 1, -contentTop),
+		Parent = frame,
+	})
+
+	-- Side padding inside a scrolling frame moves content without shrinking it, so the holder is inset by hand.
+	local holder = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(paddingValue, 0),
+		Size = UDim2.new(1, -paddingValue * 2, 0, 0),
+		Parent = scroller,
+	})
+
+	list(holder, 0)
+
+	local page
+
+	scroller:GetPropertyChangedSignal("AbsoluteWindowSize"):Connect(function()
+		stretchSoon(page)
+	end)
+
+	page = setmetatable({
+		name = name,
+		icon = options.icon,
+		description = options.description or "",
+		pinned = options.pinned == true,
+		gap = options.gap or 12,
+		stretch = options.stretch ~= false,
+		bottomPadding = paddingValue,
+		frame = frame,
+		title = title,
+		subtitle = subtitle,
+		actions = actions,
+		scroller = scroller,
+		holder = holder,
+		contentTop = contentTop,
+		rows = {},
+		cards = {},
+		toggleKeys = {},
+	}, Page)
+
+	page.tab = buildTab(page, page.pinned and ui.pinnedTabs or getSection(options.section or "Automation"))
+	pages[name] = page
+	pageList[#pageList + 1] = page
+
+	return page
+end
+
+---Record the current tab order, card places, floating cards and window size.
+---@return table
+function captureLayout()
+	local layout = { tabs = {}, pages = {}, popped = {} }
+
+	for _, section in ipairs(sectionList) do
+		for _, slot in ipairs(listSlots(section)) do
+			for _, page in ipairs(pageList) do
+				if page.tab.slot == slot then
+					table.insert(layout.tabs, page.name)
+				end
+			end
+		end
+	end
+
+	for _, page in ipairs(pageList) do
+		local rows = {}
+
+		for rowIndex, row in ipairs(page.rows) do
+			rows[rowIndex] = {}
+
+			for columnIndex, column in ipairs(row.columns) do
+				rows[rowIndex][columnIndex] = {}
+
+				for _, slot in ipairs(listSlots(column)) do
+					table.insert(rows[rowIndex][columnIndex], slotCards[slot].id)
+				end
+			end
+		end
+
+		layout.pages[page.name] = rows
+	end
+
+	for id, card in pairs(cards) do
+		if card.pop then
+			local position = card.pop.frame.Position
+
+			layout.popped[id] = { x = position.X.Offset, y = position.Y.Offset, collapsed = card.pop.collapsed }
+		end
+	end
+
+	layout.width, layout.height = Library.settings.width, Library.settings.height
+
+	return layout
+end
+
+---Apply a saved layout. Unknown names are skipped and new cards keep their default place.
+---@param layout table
+function applyLayout(layout)
+	if type(layout) ~= "table" then
+		return
+	end
+
+	if type(layout.tabs) == "table" then
+		local orders, placed = {}, {}
+
+		for _, name in ipairs(layout.tabs) do
+			local page = pages[name]
+
+			if page and not page.pinned and not placed[page] then
+				local section = page.tab.slot.Parent
+
+				orders[section] = (orders[section] or 0) + 1
+				placed[page] = true
+				page.tab.slot.LayoutOrder = orders[section] * 2
+			end
+		end
+
+		for _, page in ipairs(pageList) do
+			if not page.pinned and not placed[page] then
+				local section = page.tab.slot.Parent
+
+				orders[section] = (orders[section] or 0) + 1
+				page.tab.slot.LayoutOrder = orders[section] * 2
+			end
+		end
+	end
+
+	if type(layout.pages) == "table" then
+		for _, page in ipairs(pageList) do
+			local saved = layout.pages[page.name]
+
+			if type(saved) ~= "table" then
+				continue
+			end
+
+			local placed, counts = {}, {}
+
+			for rowIndex, savedRow in ipairs(saved) do
+				local row = page.rows[rowIndex]
+
+				if not row or type(savedRow) ~= "table" then
+					continue
+				end
+
+				for columnIndex, ids in ipairs(savedRow) do
+					local column = row.columns[columnIndex]
+
+					if not column or type(ids) ~= "table" then
+						continue
+					end
+
+					for _, id in ipairs(ids) do
+						local card = cards[id]
+
+						if card and card.page == page and not placed[card] then
+							placed[card] = true
+							counts[column] = (counts[column] or 0) + 1
+							card.slot.Parent = column
+							card.slot.LayoutOrder = counts[column] * 2
+						end
+					end
+				end
+			end
+
+			for _, card in ipairs(page.cards) do
+				if not placed[card] then
+					local column = card.defaultRow.columns[card.defaultColumn]
+
+					counts[column] = (counts[column] or 0) + 1
+					card.slot.Parent = column
+					card.slot.LayoutOrder = counts[column] * 2
+				end
+			end
+		end
+	end
+
+	local popped = type(layout.popped) == "table" and layout.popped or {}
+
+	for id, card in pairs(cards) do
+		local entry = popped[id]
+
+		if type(entry) == "table" and type(entry.x) == "number" and type(entry.y) == "number" then
+			local position = clampToScreen(Vector2.new(entry.x, entry.y), Vector2.new(DEFAULT_POP_WIDTH, 44))
+
+			if card.pop then
+				card.pop.frame.Position = UDim2.fromOffset(position.X, position.Y)
+			else
+				popOut(card, position)
+			end
+
+			if entry.collapsed == true then
+				task.defer(setCollapsed, card, true, true)
+			end
+		elseif card.pop then
+			dock(card, true)
+		end
+	end
+
+	if type(layout.width) == "number" and type(layout.height) == "number" then
+		ui.setWindowSize(layout.width, layout.height)
+	end
+end
+
+---Put every tab and card back where the script placed them.
+local function resetLayout()
+	local anyFloating = false
+
+	for _, card in pairs(cards) do
+		if card.pop then
+			anyFloating = true
+			dock(card)
+		end
+	end
+
+	task.delay(anyFloating and 0.32 or 0, function()
+		if not Library.running then
+			return
+		end
+
+		local width, height = Library.settings.width, Library.settings.height
+
+		applyLayout(defaultLayout)
+		ui.setWindowSize(width, height)
+
+		if currentPage then
+			reveal(currentPage)
+		end
+
+		saveLayoutSoon()
+	end)
+end
+
+---Get the file path of a config.
+---@param name string
+---@return string
+local function configFile(name)
+	return string.format("%s/%s.json", paths.configs, name)
+end
+
+---Turn a typed name into a safe file name.
+---@param name string
+---@return string
+local function cleanConfigName(name)
+	return (string.gsub(string.gsub(name, "[^%w%s_-]", ""), "^%s*(.-)%s*$", "%1"))
+end
+
+---List saved configs with how many toggles they turn on and when they were saved.
+---@return table[]
+local function listConfigs()
+	local entries = {}
+
+	if not canSave() or not listfiles then
+		return entries
+	end
+
+	ensureFolders()
+
+	for _, path in ipairs(listfiles(paths.configs)) do
+		local name = string.match(string.gsub(path, "\\", "/"), "([^/]+)%.json$")
+
+		if name then
+			local saved = readJson(configFile(name)) or {}
+			local on = 0
+
+			for _, value in pairs(type(saved.toggles) == "table" and saved.toggles or {}) do
+				on += value == true and 1 or 0
+			end
+
+			entries[#entries + 1] = { name = name, on = on, savedAt = tonumber(saved.savedAt) }
+		end
+	end
+
+	table.sort(entries, function(left, right)
+		return left.name < right.name
+	end)
+
+	return entries
+end
+
+---Describe when a config was saved, like the design: a time today, "yesterday", or a date.
+---@param savedAt number?
+---@return string
+local function describeSaved(savedAt)
+	if not savedAt then
+		return "saved"
+	end
+
+	local today = os.date("*t")
+	local saved = os.date("*t", savedAt)
+
+	if saved.year == today.year and saved.yday == today.yday then
+		return "saved " .. os.date("%H:%M", savedAt)
+	elseif saved.year == today.year and saved.yday == today.yday - 1 then
+		return "saved yesterday"
+	end
+
+	return "saved " .. string.gsub(os.date("%b %d", savedAt), " 0", " ")
+end
+
+---Save the toggles and settings.
+---@param name string
+---@return boolean
+local function saveConfig(name)
+	if not canSave() or name == "" then
+		return false
+	end
+
+	local settings = {}
+
+	-- Window size lives in the layout file, so loading a config never resizes the window.
+	for key, value in pairs(Library.settings) do
+		if key ~= "width" and key ~= "height" then
+			settings[key] = value
+		end
+	end
+
+	ensureFolders()
+	writefile(
+		configFile(name),
+		httpService:JSONEncode({ toggles = Library.toggles, settings = settings, savedAt = os.time() })
+	)
+	ui.activeConfig = name
+	refreshFooter()
+
+	return true
+end
+
+---Copy only known and valid values from a saved config.
+---@param saved table
+local function applyConfig(saved)
+	local settings = Library.settings
+	local savedSettings = type(saved.settings) == "table" and saved.settings or {}
+
+	for key, value in pairs(type(saved.toggles) == "table" and saved.toggles or {}) do
+		if (toggleKeys[key] or Library.toggles[key] ~= nil) and type(value) == "boolean" then
+			Library.toggles[key] = value
+		end
+	end
+
+	for key, rule in pairs(rules) do
+		local value = savedSettings[key]
+
+		if rule.kind == "slider" and type(value) == "number" then
+			-- Edited files can hold decimals, which would break the number display.
+			settings[key] = math.clamp(math.floor(value), rule.range[1], rule.range[2])
+		elseif rule.kind == "single" and table.find(rule.options, value) then
+			settings[key] = value
+		elseif rule.kind == "multi" and type(value) == "table" then
+			local selection = {}
+
+			for _, option in ipairs(rule.options) do
+				selection[option] = value[option] == true or nil
+			end
+
+			settings[key] = selection
+		end
+	end
+
+	if THEMES[savedSettings.theme] then
+		settings.theme = savedSettings.theme
+	end
+
+	if LOOKS[savedSettings.look] then
+		settings.look = savedSettings.look
+	end
+
+	if FONT_ENUMS[savedSettings.font] then
+		settings.font = savedSettings.font
+	end
+
+	if type(savedSettings.fontScale) == "number" then
+		settings.fontScale = math.clamp(savedSettings.fontScale, FONT_SCALE_RANGE[1], FONT_SCALE_RANGE[2])
+	end
+
+	queueApplyText()
+
+	if type(savedSettings.key) == "string" and pcall(function()
+		return Enum.KeyCode[savedSettings.key]
+	end) then
+		settings.key = savedSettings.key
+	end
+
+	applyAppearance()
+	refreshSettings()
+end
+
+---Load a saved config.
+---@param name string
+---@return boolean
+local function loadConfig(name)
+	local saved = readJson(configFile(name))
+
+	if not saved then
+		return false
+	end
+
+	applyConfig(saved)
+	ui.activeConfig = name
+	refreshFooter()
+
+	return true
+end
+
+---Get the name of the autoload config.
+---@return string?
+local function getAutoload()
+	if not canSave() or not isfile(paths.autoload) then
+		return nil
+	end
+
+	local name = readfile(paths.autoload)
+
+	return name ~= "" and name or nil
+end
+
+---Show the selected theme, look, key and window size on the Settings page, and redraw every control.
+function refreshSettings()
+	local settings = Library.settings
+
+	for name, entry in pairs(ui.themeSwatches or {}) do
+		local selected = name == settings.theme
+
+		if selected then
+			setColor(entry.stroke, "Color", THEME.accent)
+		else
+			setRawColor(entry.stroke, "Color", Color3.fromHex(THEME_SOURCES[name].edge))
+		end
+
+		entry.stroke.Thickness = selected and 2 or 1
+	end
+
+	if ui.lookControl then
+		ui.lookControl.paint()
+	end
+
+	if ui.keyChip then
+		ui.keyChip.Text = settings.key == "RightShift" and "RShift" or settings.key
+	end
+
+	if ui.sizeLabel then
+		ui.sizeLabel.Text = string.format("%d × %d", settings.width, settings.height)
+	end
+
+	refreshFooter()
+	repaintAll()
+end
+
+---Show a short message under the config list.
+---@param value string
+local function setConfigNote(value)
+	ui.configNote.Text = value
+	ui.configNote.Parent.Parent.Visible = value ~= ""
+end
+
+---Rebuild the saved config list.
+function refreshConfigList()
+	for _, child in ipairs(ui.configList:GetChildren()) do
+		if child:IsA("GuiObject") then
+			child:Destroy()
+		end
+	end
+
+	local entries = listConfigs()
+	local autoload = getAutoload()
+	local names = {}
+
+	ui.autoloadName = autoload
+
+	for _, entry in ipairs(entries) do
+		names[#names + 1] = entry.name
+	end
+
+	if not table.find(names, ui.selectedConfig) then
+		ui.selectedConfig = nil
+	end
+
+	for order, entry in ipairs(entries) do
+		local selected = entry.name == ui.selectedConfig
+		local row = create("TextButton", {
+			AutoButtonColor = false,
+			BackgroundColor3 = selected and THEME.accentBg or THEME.inset,
+			LayoutOrder = order,
+			Size = UDim2.new(1, 0, 0, 46),
+			Text = "",
+			Parent = ui.configList,
+		})
+
+		style(row, 10, selected and THEME.accentEdge or THEME.edge)
+		addPress(row, 0.98)
+		icon(row, selected and "circle-dot" or "circle", 14, selected and THEME.accent or THEME.muted, {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 12, 0.5, 0),
+		})
+
+		local nameSize, subSize = textSize("medium", 14), textSize("body", 11)
+		local top = math.floor((46 - nameSize - subSize) / 2) + 2
+
+		text(row, entry.name, 14, "medium", THEME.text, {
+			Position = UDim2.fromOffset(36, top),
+			Size = UDim2.new(1, -130, 0, nameSize),
+		})
+		text(row, string.format("%d toggles · %s", entry.on, describeSaved(entry.savedAt)), 11, "body", THEME.muted, {
+			Position = UDim2.fromOffset(36, top + nameSize - 4),
+			Size = UDim2.new(1, -130, 0, subSize),
+		})
+
+		if entry.name == autoload then
+			local badge = create("Frame", {
+				AnchorPoint = Vector2.new(1, 0.5),
+				AutomaticSize = Enum.AutomaticSize.X,
+				BackgroundColor3 = THEME.accent,
+				Position = UDim2.new(1, -12, 0.5, 0),
+				Size = UDim2.fromOffset(0, textSize("bold", 10)),
+				Parent = row,
+			})
+
+			create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = badge })
+			pad(badge, 0, 6)
+			text(badge, caps("Autoload"), 10, "bold", THEME.accentInk, {
+				AutomaticSize = Enum.AutomaticSize.X,
+				Size = UDim2.new(0, 0, 1, 0),
+				TextTruncate = Enum.TextTruncate.None,
+			})
+		end
+
+		row.MouseButton1Click:Connect(function()
+			ui.selectedConfig = entry.name
+			ui.configName.Text = entry.name
+			refreshConfigList()
+		end)
+	end
+
+	ui.configEmpty.Parent.Parent.Visible = #entries == 0
+
+	if ui.autoloadButton then
+		local isAutoload = ui.selectedConfig ~= nil and ui.selectedConfig == autoload
+
+		ui.autoloadButton.Text = isAutoload and "Clear autoload" or "Set autoload"
+	end
+
+	refreshFooter()
+end
+
+---Build one settings row: a label on the left, controls on the right. Returns the right side.
+---@param card table
+---@param title string
+---@param sub string?
+---@return Frame
+local function settingsRow(card, title, sub)
+	local titleSize = textSize("body", 14)
+	local subSize = sub and textSize("body", 12) or 0
+	local height = math.max(30, titleSize + subSize - 4)
+	local row = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		Parent = addBlock(card, { gap = 0 }),
+	})
+
+	local top = math.floor((height - titleSize - (sub and subSize - 4 or 0)) / 2)
+
+	text(row, title, 14, "body", THEME.text, {
+		Position = UDim2.fromOffset(0, top),
+		Size = UDim2.new(0.5, 0, 0, titleSize),
+	})
+
+	if sub then
+		text(row, sub, 12, "body", THEME.muted, {
+			Position = UDim2.fromOffset(0, top + titleSize - 4),
+			Size = UDim2.new(0.75, 0, 0, subSize),
+		})
+	end
+
+	local right = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, 0, 0.5, 0),
+		Size = UDim2.fromOffset(0, 30),
+		Parent = row,
+	})
+
+	list(right, 8, true).HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+	return right
+end
+
+---Build a small outlined button for settings rows.
+---@param parent Instance
+---@param label string
+---@param order number
+---@param callback function
+---@return TextButton
+local function smallButton(parent, label, order, callback)
+	local button = makeButton(parent, label, "ghost", callback, 30)
+
+	button.AutomaticSize = Enum.AutomaticSize.X
+	button.Size = UDim2.fromOffset(0, 30)
+	button.LayoutOrder = order
+	button:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 8)
+	pad(button, 0, 12)
+
+	return button
+end
+
+---Build the Settings page, matching the design.
+---@param window table
+local function buildSettings(window)
+	local settingsPage = window:AddPage("Settings", { icon = "settings", pinned = true, title = false })
+	local row = settingsPage:AddRow({ 1, 1 })
+
+	-- Theme swatches show each theme's own rail, edge and accent.
+	local theme = row:AddCard("Theme", 1, { id = "DeepVein/Theme" })
+
+	theme:SetNote("Named after ores")
+
+	local grid = theme:AddFrame(4 * 46 + 3 * 8)
+
+	create("UIGridLayout", {
+		CellPadding = UDim2.fromOffset(8, 8),
+		CellSize = UDim2.new(0.5, -4, 0, 46),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Parent = grid,
+	})
+
+	ui.themeSwatches = {}
+
+	for order, name in ipairs(THEME_ORDER) do
+		local source = THEME_SOURCES[name]
+		local swatch = create("TextButton", {
+			AutoButtonColor = false,
+			BackgroundColor3 = Color3.fromHex(source.window),
+			LayoutOrder = order,
+			Text = "",
+			Parent = grid,
+		})
+
+		style(swatch, 10)
+
+		local stroke = create("UIStroke", { Color = Color3.fromHex(source.edge), Parent = swatch })
+
+		stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+		local stripes = create("Frame", {
+			AnchorPoint = Vector2.new(0, 0.5),
+			BackgroundTransparency = 1,
+			ClipsDescendants = true,
+			Position = UDim2.new(0, 10, 0.5, 0),
+			Size = UDim2.fromOffset(27, 22),
+			Parent = swatch,
+		})
+
+		for index, color in ipairs({ source.rail, source.stripe, source.accent }) do
+			local stripe = create("Frame", {
+				BackgroundColor3 = Color3.fromHex(color),
+				Position = UDim2.fromOffset((index - 1) * 9, 0),
+				Size = UDim2.fromOffset(9, 22),
+				Parent = stripes,
+			})
+
+			if index ~= 2 then
+				create("UICorner", { CornerRadius = UDim.new(0, 5), Parent = stripe })
+				create("Frame", {
+					BackgroundColor3 = Color3.fromHex(color),
+					Position = UDim2.fromOffset(index == 1 and 4 or 0, 0),
+					Size = UDim2.fromOffset(5, 22),
+					Parent = stripe,
+				})
+			end
+		end
+
+		local label = text(swatch, name, 13, "medium", THEME.text, {
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 47, 0.5, 0),
+			Size = UDim2.new(1, -52, 0, textSize("medium", 13)),
+		})
+
+		setRawColor(label, "TextColor3", Color3.fromHex(source.text))
+		ui.themeSwatches[name] = { stroke = stroke }
+		addPress(swatch)
+		swatch.MouseButton1Click:Connect(function()
+			Library.settings.theme = name
+			applyAppearance()
+			refreshSettings()
+		end)
+	end
+
+	local look = row:AddCard("Look", 1, { id = "DeepVein/Look" })
+
+	ui.lookControl = look:AddSegmented("look", nil, LOOK_ORDER, Library.settings.look, function()
+		applyAppearance()
+	end)
+
+	local fontCard = row:AddCard("Font", 1, { id = "DeepVein/Font" })
+
+	local previews = {}
+
+	for _, name in ipairs(FONT_ORDER) do
+		previews[name] = Font.new(fontFamily(name) or FONTS.body.Family)
+	end
+
+	fontCard:AddChips({
+		{
+			name = "Font",
+			key = "font",
+			choices = FONT_ORDER,
+			single = true,
+			fonts = previews,
+			callback = queueApplyText,
+		},
+	}, { label = "Font", columns = 2 })
+	fontCard:AddSlider("fontScale", "Text size", FONT_SCALE_RANGE, "%", 100, queueApplyText, {
+		ticks = { "80%", "100%", "125%" },
+	})
+
+	local windowCard = row:AddCard("Window", 1, { id = "DeepVein/Window" })
+	local keyRow = settingsRow(windowCard, "Hide key")
+	local chip = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = THEME.deep,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(0, 26),
+		Parent = keyRow,
+	})
+
+	style(chip, 7, THEME.buttonEdge)
+	pad(chip, 0, 10)
+
+	-- The thicker bottom edge makes it look like a key.
+	local keyEdge = create("Frame", {
+		AnchorPoint = Vector2.new(0.5, 1),
+		BackgroundColor3 = THEME.buttonEdge,
+		Position = UDim2.new(0.5, 0, 1, 2),
+		Size = UDim2.new(1, 18, 0, 3),
+		ZIndex = 0,
+		Parent = chip,
+	})
+
+	create("UICorner", { CornerRadius = UDim.new(0, 3), Parent = keyEdge })
+
+	ui.keyChip = text(chip, "RShift", 13, "mono", THEME.text, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+
+	smallButton(keyRow, "Change", 2, function()
+		ui.capturingKey = true
+		ui.keyChip.Text = "Press a key"
+	end)
+
+	local sizeRow = settingsRow(windowCard, "Window size")
+
+	ui.sizeLabel = text(sizeRow, "", 13, "mono", THEME.soft, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 1,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+
+	smallButton(sizeRow, "Reset", 2, function()
+		ui.setWindowSize(DEFAULT_SIZE.X, DEFAULT_SIZE.Y)
+		refreshSettings()
+		saveLayoutSoon()
+	end)
+
+	local layoutRow = settingsRow(windowCard, "Layout", "Tab order, card order, popped-out cards")
+
+	smallButton(layoutRow, "Reset", 1, resetLayout)
+
+	local configs = row:AddCard("Configs", 2, { id = "DeepVein/Configs" })
+	local inputRow = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 36),
+		Parent = addBlock(configs),
+	})
+
+	list(inputRow, 8, true)
+
+	ui.configName = create("TextBox", {
+		BackgroundColor3 = THEME.deep,
+		ClearTextOnFocus = false,
+		FontFace = FONTS.body,
+		LayoutOrder = 1,
+		PlaceholderColor3 = THEME.muted,
+		PlaceholderText = "Name a new config",
+		Size = UDim2.new(1, -70, 0, 36),
+		Text = "",
+		TextColor3 = THEME.text,
+		TextSize = textSize("body", 13),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = inputRow,
+	})
+
+	style(ui.configName, 9, THEME.buttonEdge)
+	pad(ui.configName, 0, 12)
+
+	local saveButton = makeButton(inputRow, "Save", "primary", function()
+		local name = cleanConfigName(ui.configName.Text)
+
+		if saveConfig(name) then
+			ui.selectedConfig = name
+			setConfigNote("")
+			refreshConfigList()
+		else
+			setConfigNote("Type a config name first.")
+		end
+	end, 36)
+
+	saveButton.LayoutOrder = 2
+	saveButton.Size = UDim2.fromOffset(62, 36)
+
+	local listHolder = configs:AddFrame(0)
+
+	listHolder.AutomaticSize = Enum.AutomaticSize.Y
+	ui.configList = listHolder
+	list(listHolder, 6)
+
+	ui.configEmpty = configs:AddText("No saved configs yet.", { color = THEME.muted, size = 12 })
+	ui.configNote = configs:AddText("", { color = THEME.muted, size = 12 })
+	ui.configNote.Parent.Parent.Visible = false
+
+	local firstRow = configs:AddButtonRow()
+
+	firstRow:AddButton("Load", function()
+		local name = ui.selectedConfig
+
+		if not name then
+			setConfigNote("Pick a config first.")
+		elseif loadConfig(name) then
+			setConfigNote("")
+		else
+			setConfigNote("Could not read " .. name)
+		end
+	end, "text")
+
+	firstRow:AddButton("Overwrite", function()
+		local name = ui.selectedConfig
+
+		if name and saveConfig(name) then
+			setConfigNote("")
+			refreshConfigList()
+		else
+			setConfigNote("Pick a config first.")
+		end
+	end, "text")
+
+	local secondRow = configs:AddButtonRow()
+
+	ui.autoloadButton = secondRow:AddButton("Set autoload", function()
+		local name = ui.selectedConfig
+
+		if not name then
+			setConfigNote("Pick a config first.")
+
+			return
+		end
+
+		ensureFolders()
+		writefile(paths.autoload, getAutoload() == name and "" or name)
+		setConfigNote("")
+		refreshConfigList()
+	end, "text")
+
+	secondRow:AddButton("Delete", function()
+		local name = ui.selectedConfig
+
+		if not delfile then
+			setConfigNote("This executor cannot delete files.")
+
+			return
+		elseif not name then
+			setConfigNote("Pick a config first.")
+
+			return
+		end
+
+		delfile(configFile(name))
+
+		if getAutoload() == name then
+			writefile(paths.autoload, "")
+		end
+
+		if ui.activeConfig == name then
+			ui.activeConfig = nil
+		end
+
+		ui.selectedConfig = nil
+		ui.configName.Text = ""
+		setConfigNote("")
+		refreshConfigList()
+	end, "danger")
+
+	if not canSave() then
+		setConfigNote("This executor cannot save files.")
+	end
+
+	local unload = row:AddCard("Unload", 2, { id = "DeepVein/Unload", header = false, tone = "danger" })
+	local unloadRow = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 38),
+		Parent = addBlock(unload, { gap = 0 }),
+	})
+
+	local titleSize, subSize = textSize("medium", 14), textSize("body", 12)
+	local titleTop = math.floor((38 - titleSize - subSize + 4) / 2)
+	local unloadTitle = text(unloadRow, "Unload script", 14, "medium", THEME.dangerTitle, {
+		Position = UDim2.fromOffset(0, titleTop),
+		Size = UDim2.new(1, -110, 0, titleSize),
+	})
+
+	text(unloadRow, "Stops every loop and closes this window.", 12, "body", THEME.dangerSub, {
+		Position = UDim2.fromOffset(0, titleTop + titleSize - 4),
+		Size = UDim2.new(1, -110, 0, subSize),
+	})
+
+	local unloadButton = makeButton(unloadRow, "Unload", "dangerSolid", function()
+		window:Destroy()
+	end, 36)
+
+	unloadButton.AnchorPoint = Vector2.new(1, 0.5)
+	unloadButton.Position = UDim2.new(1, 0, 0.5, 0)
+	unloadButton.Size = UDim2.fromOffset(72, 36)
+	unload:AddHandle(unloadTitle)
+end
+
+---Get the screen area below the Roblox top bar, where the window lives.
+---@return Vector2
+local function getScreenArea()
+	local inset = game:GetService("GuiService"):GetGuiInset()
+
+	return workspace.CurrentCamera.ViewportSize - inset
+end
+
+---Work out how far to shrink the window to fit the screen.
+---@return number
+local function computeScale()
+	local settings = Library.settings
+
+	return math.min(1, ui.viewport.X * 0.94 / settings.width, ui.viewport.Y * 0.94 / settings.height)
+end
+
+---Build the window frame: header, rail, page area, footer and the layers above them.
+---@param options table
+local function buildWindow(options)
+	local settings = Library.settings
+	local title = options.title or "Script"
+
+	screenGui = create("ScreenGui", {
+		Name = "DeepVein",
+		DisplayOrder = 20,
+		ResetOnSpawn = false,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		Parent = gethui and gethui() or coreGui,
+	})
+
+	ui.iconAsset = loadIcons()
+	ui.viewport = getScreenArea()
+	ui.scale = computeScale()
+	ui.windowShown = true
+	ui.minimized = false
+
+	local window = create("Frame", {
+		Active = true,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		BackgroundColor3 = THEME.window,
+		ClipsDescendants = true,
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.fromOffset(settings.width, settings.height),
+		Parent = screenGui,
+	})
+
+	glassy[window] = 0
+	style(window, 14, THEME.edge)
+	ui.window = window
+	ui.windowScale = create("UIScale", { Scale = ui.scale * 0.94, Parent = window })
+
+	-- Header.
+	local header = create("Frame", {
+		Active = true,
+		BackgroundColor3 = THEME.header,
+		Size = UDim2.new(1, 0, 0, HEADER_HEIGHT),
+		ZIndex = 2,
+		Parent = window,
+	})
+
+	glassy[header] = 0
+	style(header, 14)
+	create("Frame", {
+		BackgroundColor3 = THEME.header,
+		Position = UDim2.new(0, 0, 1, -14),
+		Size = UDim2.new(1, 0, 0, 14),
+		Parent = header,
+	})
+	create("Frame", {
+		BackgroundColor3 = THEME.line,
+		Position = UDim2.new(0, 0, 1, -1),
+		Size = UDim2.new(1, 0, 0, 1),
+		Parent = header,
+	})
+
+	icon(header, "gem", 26, THEME.accent, { Position = UDim2.fromOffset(20, 19) })
+	text(header, caps(title), 17, "display", THEME.text, {
+		Position = UDim2.fromOffset(56, 16),
+		Size = UDim2.fromOffset(BRAND_WIDTH - 36, 17),
+	})
+	text(header, options.subtitle or "", 11, "body", THEME.muted, {
+		Position = UDim2.fromOffset(56, 35),
+		Size = UDim2.fromOffset(BRAND_WIDTH - 36, 14),
+	})
+
+	local searchFrame = create("Frame", {
+		BackgroundColor3 = THEME.field,
+		Position = UDim2.fromOffset(20 + BRAND_WIDTH + 16, 13),
+		Size = UDim2.new(1, -560, 0, 38),
+		Parent = header,
+	})
+
+	local searchStroke = style(searchFrame, 10, THEME.edge)
+
+	icon(searchFrame, "search", 15, THEME.muted, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 14, 0.5, 0),
+	})
+
+	local search = create("TextBox", {
+		BackgroundTransparency = 1,
+		ClearTextOnFocus = false,
+		FontFace = FONTS.body,
+		PlaceholderColor3 = THEME.muted,
+		PlaceholderText = "Search toggles and settings",
+		Position = UDim2.fromOffset(39, 0),
+		Size = UDim2.new(1, -78, 1, 0),
+		Text = "",
+		TextColor3 = THEME.text,
+		TextSize = textSize("body", 14),
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = searchFrame,
+	})
+
+	local slash = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(20, 18),
+		Parent = searchFrame,
+	})
+
+	style(slash, 5, THEME.buttonEdge)
+	text(slash, "/", 11, "mono", THEME.muted, {
+		Size = UDim2.fromScale(1, 1),
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+
+	ui.search = search
+
+	search.Focused:Connect(function()
+		fadeColor(searchStroke, "Color", THEME.accentEdge)
+	end)
+
+	search.FocusLost:Connect(function()
+		fadeColor(searchStroke, "Color", THEME.edge)
+	end)
+
+	local right = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, -16, 0.5, 0),
+		Size = UDim2.fromOffset(0, 34),
+		Parent = header,
+	})
+
+	list(right, 16, true).HorizontalAlignment = Enum.HorizontalAlignment.Right
+
+	---Give the search box whatever width the right side leaves.
+	local function fitSearch()
+		local used = right.AbsoluteSize.X / math.max(ui.windowScale.Scale, 0.01)
+
+		searchFrame.Size = UDim2.new(1, -(20 + BRAND_WIDTH + 16 + used + 16 + 16), 0, 38)
+	end
+
+	right:GetPropertyChangedSignal("AbsoluteSize"):Connect(fitSearch)
+
+	local stat = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(0, 34),
+		Visible = false,
+		Parent = right,
+	})
+
+	pad(stat, 0, 4)
+
+	local statLayout = list(stat, 0)
+
+	statLayout.HorizontalAlignment = Enum.HorizontalAlignment.Right
+	statLayout.VerticalAlignment = Enum.VerticalAlignment.Center
+
+	ui.stat = stat
+	ui.statName = text(stat, "", 10, "medium", THEME.muted, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(0, 12),
+		TextTruncate = Enum.TextTruncate.None,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+	ui.statValue = text(stat, "", 17, "monoBold", THEME.gold, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 2,
+		Size = UDim2.fromOffset(0, 20),
+		TextTruncate = Enum.TextTruncate.None,
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+
+	local status = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = THEME.field,
+		LayoutOrder = 2,
+		Size = UDim2.fromOffset(0, 30),
+		Parent = right,
+	})
+
+	pill(status)
+	pad(status, 0, 12)
+	list(status, 7, true)
+	ui.status = status
+	ui.statusStroke = create("UIStroke", { Color = THEME.edge, Parent = status })
+	ui.statusStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	ui.statusDot = create("Frame", {
+		BackgroundColor3 = THEME.faint,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(8, 8),
+		Parent = status,
+	})
+
+	pill(ui.statusDot)
+	ui.statusGlow = create("UIStroke", { Color = THEME.accent, Thickness = 3, Transparency = 1, Parent = ui.statusDot })
+	ui.statusText = text(status, "Idle", 13, "medium", THEME.soft, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 2,
+		Size = UDim2.fromOffset(0, 30),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+
+	local controls = create("Frame", {
+		BackgroundTransparency = 1,
+		LayoutOrder = 3,
+		Size = UDim2.fromOffset(68, 32),
+		Parent = right,
+	})
+
+	list(controls, 4, true)
+
+	local minimizeButton = iconButton(controls, "minus", { LayoutOrder = 1, Size = UDim2.fromOffset(32, 32) })
+	local closeButton = iconButton(controls, "x", { LayoutOrder = 2, Size = UDim2.fromOffset(32, 32) })
+
+	minimizeButton:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 8)
+	closeButton:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(0, 8)
+
+	minimizeButton.MouseButton1Click:Connect(function()
+		ui.setMinimized(not ui.minimized)
+	end)
+
+	closeButton.MouseButton1Click:Connect(function()
+		ui.setWindowVisible(false)
+	end)
+
+	-- Rail.
+	local rail = create("Frame", {
+		BackgroundColor3 = THEME.rail,
+		Position = UDim2.fromOffset(0, HEADER_HEIGHT),
+		Size = UDim2.new(0, RAIL_WIDTH, 1, -HEADER_HEIGHT - FOOTER_HEIGHT),
+		Parent = window,
+	})
+
+	glassy[rail] = 0
+	create("Frame", {
+		BackgroundColor3 = THEME.line,
+		Position = UDim2.new(1, -1, 0, 0),
+		Size = UDim2.new(0, 1, 1, 0),
+		Parent = rail,
+	})
+
+	ui.sectionHolder = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Position = UDim2.fromOffset(12, 14),
+		Size = UDim2.new(1, -24, 0, 0),
+		Parent = rail,
+	})
+
+	list(ui.sectionHolder, 0)
+
+	ui.pinnedTabs = create("Frame", {
+		BackgroundTransparency = 1,
+		Position = UDim2.new(0, 12, 1, -(14 + 54 + 6 + TAB_HEIGHT)),
+		Size = UDim2.new(1, -24, 0, TAB_HEIGHT),
+		Parent = rail,
+	})
+
+	list(ui.pinnedTabs, 0)
+
+	local profile = create("Frame", {
+		BackgroundColor3 = THEME.inset,
+		Position = UDim2.new(0, 12, 1, -(14 + 54)),
+		Size = UDim2.new(1, -24, 0, 54),
+		Parent = rail,
+	})
+
+	style(profile, 10, THEME.line)
+
+	local localPlayer = playersService.LocalPlayer
+	local playerName = localPlayer and localPlayer.Name or "Player"
+	local avatar = create("Frame", {
+		AnchorPoint = Vector2.new(0, 0.5),
+		BackgroundColor3 = THEME.accentAvatar,
+		Position = UDim2.new(0, 10, 0.5, 0),
+		Size = UDim2.fromOffset(32, 32),
+		Parent = profile,
+	})
+
+	pill(avatar)
+
+	-- The design's initials, like "CS" for ChillSato37: the capitals in the name, or its first two letters.
+	local initials = string.gsub(playerName, "[^%u]", "")
+
+	initials = #initials >= 2 and string.sub(initials, 1, 2) or string.upper(string.sub(playerName, 1, 2))
+
+	text(avatar, initials, 13, "display", THEME.accent, {
+		Size = UDim2.fromScale(1, 1),
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+
+	local nameSize, lineSize = textSize("medium", 13), textSize("body", 11)
+	local nameTop = math.floor((54 - nameSize - lineSize + 4) / 2)
+
+	text(profile, playerName, 13, "medium", THEME.text, {
+		Position = UDim2.fromOffset(52, nameTop),
+		Size = UDim2.new(1, -58, 0, nameSize),
+	})
+	ui.profileLine = text(profile, "", 11, "body", THEME.muted, {
+		Position = UDim2.fromOffset(52, nameTop + nameSize - 4),
+		Size = UDim2.new(1, -58, 0, lineSize),
+	})
+
+	-- Page area.
+	ui.main = create("Frame", {
+		BackgroundTransparency = 1,
+		ClipsDescendants = true,
+		Position = UDim2.fromOffset(RAIL_WIDTH, HEADER_HEIGHT),
+		Size = UDim2.new(1, -RAIL_WIDTH, 1, -HEADER_HEIGHT - FOOTER_HEIGHT),
+		Parent = window,
+	})
+
+	-- Footer.
+	local footer = create("Frame", {
+		AnchorPoint = Vector2.new(0, 1),
+		BackgroundColor3 = THEME.header,
+		Position = UDim2.fromScale(0, 1),
+		Size = UDim2.new(1, 0, 0, FOOTER_HEIGHT),
+		Parent = window,
+	})
+
+	glassy[footer] = 0
+	create("Frame", {
+		BackgroundColor3 = THEME.line,
+		Size = UDim2.new(1, 0, 0, 1),
+		Parent = footer,
+	})
+
+	local footerRow = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Parent = footer,
+	})
+
+	pad(footerRow, 0, 16)
+	list(footerRow, 14, true)
+
+	local keyGroup = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(0, 18),
+		Parent = footerRow,
+	})
+
+	list(keyGroup, 4, true)
+
+	local keyChip = create("Frame", {
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundTransparency = 1,
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(0, 16),
+		Parent = keyGroup,
+	})
+
+	style(keyChip, 4, THEME.buttonEdge)
+	pad(keyChip, 0, 5)
+	ui.footerKey = text(keyChip, "RShift", 11, "mono", THEME.soft, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+	text(keyGroup, "hide", 11, "body", THEME.muted, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 2,
+		Size = UDim2.new(0, 0, 1, 0),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+	ui.footerConfig = text(footerRow, "Config: none", 11, "body", THEME.muted, {
+		AutomaticSize = Enum.AutomaticSize.X,
+		LayoutOrder = 2,
+		RichText = true,
+		Size = UDim2.fromOffset(0, 18),
+		TextTruncate = Enum.TextTruncate.None,
+	})
+	ui.footerRight = text(footer, "", 11, "body", THEME.muted, {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -16, 0.5, 0),
+		Size = UDim2.fromOffset(240, 18),
+		TextXAlignment = Enum.TextXAlignment.Right,
+	})
+
+	-- Resize grip in the bottom right corner.
+	local grip = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 1),
+		AutoButtonColor = false,
+		BackgroundTransparency = 1,
+		Position = UDim2.new(1, -2, 1, -2),
+		Size = UDim2.fromOffset(14, 14),
+		Text = "",
+		ZIndex = 5,
+		Parent = window,
+	})
+
+	for _, offset in ipairs({ { 10, 10 }, { 10, 6 }, { 6, 10 }, { 10, 2 }, { 6, 6 }, { 2, 10 } }) do
+		create("Frame", {
+			BackgroundColor3 = THEME.faint,
+			Position = UDim2.fromOffset(offset[1], offset[2]),
+			Size = UDim2.fromOffset(2, 2),
+			Parent = grip,
+		})
+	end
+
+	-- Dragged tabs and cards ride above everything else in the window.
+	ui.dragLayer = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 10,
+		Parent = window,
+	})
+
+	-- Floating cards live outside the window so they stay up while it is hidden.
+	ui.popLayer = create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ZIndex = 5,
+		Parent = screenGui,
+	})
+
+	local reopen = create("TextButton", {
+		AutoButtonColor = false,
+		BackgroundColor3 = THEME.window,
+		Position = UDim2.fromOffset(-200, 20),
+		Size = UDim2.fromOffset(170, 40),
+		Text = "",
+		Visible = false,
+		ZIndex = 6,
+		Parent = screenGui,
+	})
+
+	style(reopen, 10, THEME.edge)
+	hover(reopen, THEME.window, THEME.card)
+	addPress(reopen)
+	icon(reopen, "gem", 18, THEME.accent, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 12, 0.5, 0),
+	})
+	text(reopen, caps(title), 13, "display", THEME.text, {
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 38, 0.5, 0),
+		Size = UDim2.new(1, -46, 0, 18),
+	})
+
+	reopen.MouseButton1Click:Connect(function()
+		ui.setWindowVisible(true)
+	end)
+
+	---Show or hide the window. Floating cards stay where they are.
+	---@param visible boolean
+	function ui.setWindowVisible(visible)
+		if ui.windowShown == visible then
+			return
+		end
+
+		ui.windowShown = visible
+
+		if visible then
+			window.Visible = true
+			ui.windowScale.Scale = ui.scale * 0.94
+			tween(ui.windowScale, { Scale = ui.scale }, 0.34, Enum.EasingStyle.Back)
+			tween(reopen, { Position = UDim2.fromOffset(-200, 20) }, 0.2)
+
+			task.delay(0.2, function()
+				if ui.windowShown then
+					reopen.Visible = false
+				end
+			end)
+		else
+			tween(ui.windowScale, { Scale = ui.scale * 0.92 }, 0.14)
+			reopen.Visible = true
+			tween(reopen, { Position = UDim2.fromOffset(20, 20) }, 0.36, Enum.EasingStyle.Back)
+
+			task.delay(0.14, function()
+				if not ui.windowShown then
+					window.Visible = false
+				end
+			end)
+		end
+	end
+
+	---Hide or show everything, including floating cards.
+	local function toggleEverything()
+		local shown = ui.windowShown or ui.popLayer.Visible
+
+		ui.popLayer.Visible = not shown
+		ui.setWindowVisible(not shown)
+
+		if shown then
+			reopen.Visible = false
+		end
+	end
+
+	---Resize the window within the allowed limits.
+	---@param width number
+	---@param height number
+	function ui.setWindowSize(width, height)
+		local maxWidth = math.max(MIN_WINDOW_SIZE.X, ui.viewport.X / ui.scale)
+		local maxHeight = math.max(MIN_WINDOW_SIZE.Y, ui.viewport.Y / ui.scale)
+
+		settings.width = math.clamp(math.floor(width), MIN_WINDOW_SIZE.X, maxWidth)
+		settings.height = math.clamp(math.floor(height), MIN_WINDOW_SIZE.Y, maxHeight)
+
+		if not ui.minimized then
+			window.Size = UDim2.fromOffset(settings.width, settings.height)
+		end
+
+		if ui.sizeLabel then
+			ui.sizeLabel.Text = string.format("%d × %d", settings.width, settings.height)
+		end
+	end
+
+	---Fold the window down to its header, or open it again.
+	---@param minimized boolean
+	function ui.setMinimized(minimized)
+		ui.minimized = minimized
+		grip.Visible = not minimized
+		tween(window, { Size = UDim2.fromOffset(settings.width, minimized and HEADER_HEIGHT or settings.height) }, 0.32)
+	end
+
+	header.InputBegan:Connect(function(input)
+		if not isPress(input) or pointer.drag or search:IsFocused() then
+			return
+		end
+
+		local start = inputPosition(input)
+		local origin = window.Position
+
+		pointer.drag = {
+			move = function(position)
+				local delta = position - start
+				local viewport = ui.viewport
+				local halfHeight = window.AbsoluteSize.Y / 2
+				local x = math.clamp(origin.X.Offset + delta.X, -viewport.X / 2, viewport.X / 2)
+				local topLimit = math.min(halfHeight - viewport.Y / 2, 0)
+				local y = math.clamp(origin.Y.Offset + delta.Y, topLimit, math.max(topLimit, viewport.Y / 2))
+
+				window.Position = UDim2.new(0.5, x, 0.5, y)
+			end,
+			finish = function() end,
+		}
+	end)
+
+	grip.InputBegan:Connect(function(input)
+		if not isPress(input) or pointer.drag then
+			return
+		end
+
+		local start = inputPosition(input)
+		local startWidth, startHeight = settings.width, settings.height
+		local startPosition = window.Position
+
+		pointer.drag = {
+			move = function(position)
+				local delta = position - start
+
+				ui.setWindowSize(startWidth + delta.X / ui.scale, startHeight + delta.Y / ui.scale)
+
+				-- The window is centered on its position, so move it to keep the top-left corner still.
+				window.Position = startPosition
+					+ UDim2.fromOffset(
+						(settings.width - startWidth) * ui.scale / 2,
+						(settings.height - startHeight) * ui.scale / 2
+					)
+			end,
+			finish = function()
+				saveLayoutSoon()
+			end,
+		}
+	end)
+
+	search:GetPropertyChangedSignal("Text"):Connect(function()
+		local query = string.lower(search.Text)
+		local firstMatch = nil
+
+		for _, row in ipairs(searchRows) do
+			local matches = query == "" or string.find(row.text, query, 1, true) ~= nil
+
+			row.frame.Visible = matches
+			firstMatch = firstMatch or (matches and query ~= "" and row.page)
+		end
+
+		if firstMatch then
+			showPage(firstMatch.name)
+		end
+	end)
+
+	connect(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), function()
+		ui.viewport = getScreenArea()
+		ui.scale = computeScale()
+		ui.windowScale.Scale = ui.scale
+		ui.setWindowSize(settings.width, settings.height)
+		stretchSoon(currentPage)
+
+		for _, card in pairs(cards) do
+			if card.pop then
+				card.pop.scale.Scale = ui.scale
+			end
+		end
+	end)
+
+	connect(userInputService.InputChanged, function(input)
+		if not isMove(input) then
+			return
+		end
+
+		local position = inputPosition(input)
+		local pending = pointer.pending
+
+		pointer.position = position
+
+		if pending and (position - pending.start).Magnitude >= DRAG_THRESHOLD then
+			pointer.pending = nil
+			pointer.drag = pending.handlers.begin and pending.handlers.begin(position, pending.start) or nil
+		end
+
+		if pointer.drag then
+			pointer.drag.move(position)
+		end
+	end)
+
+	connect(userInputService.InputEnded, function(input)
+		if not isPress(input) then
+			return
+		end
+
+		local pending, drag = pointer.pending, pointer.drag
+
+		pointer.pending, pointer.drag = nil, nil
+
+		if pending and pending.handlers.click then
+			safeCall("Click", pending.handlers.click)
+		end
+
+		if drag then
+			safeCall("Drop", drag.finish, inputPosition(input))
+		end
+	end)
+
+	connect(userInputService.InputBegan, function(input, processed)
+		if input.UserInputType ~= Enum.UserInputType.Keyboard then
+			return
+		end
+
+		if ui.capturingKey then
+			ui.capturingKey = false
+
+			-- Escape cancels, so the hide key can't be set to the game menu key.
+			if input.KeyCode ~= Enum.KeyCode.Escape and input.KeyCode ~= Enum.KeyCode.Unknown then
+				settings.key = input.KeyCode.Name
+			end
+
+			refreshSettings()
+		elseif not processed and input.KeyCode.Name == settings.key then
+			toggleEverything()
+		elseif not processed and input.KeyCode == Enum.KeyCode.Slash and ui.windowShown then
+			task.defer(function()
+				search:CaptureFocus()
+			end)
+		end
+	end)
+
+	task.defer(fitSearch)
+end
+
+---Show a status in the header pill. Active lights it up and makes the dot glow.
+---@param value string
+---@param active boolean
+function Window:SetStatus(value, active)
+	setText(ui.statusText, value)
+
+	if ui.statusActive == active then
+		return
+	end
+
+	ui.statusActive = active
+	fadeColor(ui.status, "BackgroundColor3", active and THEME.accentBg or THEME.field, 0.3)
+	fadeColor(ui.statusStroke, "Color", active and THEME.accentEdge or THEME.edge, 0.3)
+	fadeColor(ui.statusText, "TextColor3", active and THEME.accentText or THEME.soft, 0.3)
+	fadeColor(ui.statusDot, "BackgroundColor3", active and THEME.accent or THEME.faint, 0.3)
+
+	if ui.pulse then
+		ui.pulse:Cancel()
+		ui.pulse = nil
+	end
+
+	ui.statusGlow.Transparency = 1
+
+	if active then
+		local info = TweenInfo.new(1.1, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, -1, true)
+
+		ui.statusGlow.Transparency = 0.55
+		ui.pulse = tweenService:Create(ui.statusGlow, info, { Transparency = 0.9 })
+		ui.pulse:Play()
+	end
+end
+
+---Show a named number in the header, such as cash.
+---@param name string
+---@param value string
+function Window:SetStat(name, value)
+	ui.stat.Visible = true
+	setText(ui.statName, caps(name))
+	setText(ui.statValue, value)
+end
+
+---Set the second line of the profile card in the rail.
+---@param value string
+function Window:SetProfile(value)
+	setText(ui.profileLine, value)
+end
+
+---Check whether a page is on screen.
+---@param name string
+---@return boolean
+function Window:IsPageVisible(name)
+	return ui.windowShown and not ui.minimized and currentPage ~= nil and currentPage.name == name
+end
+
+---Turn every toggle off.
+function Window:DisableAll()
+	for key in pairs(toggleKeys) do
+		setToggle(key, false)
+	end
+end
+
+---Set a toggle from the script, updating every row bound to it.
+---@param key string
+---@param enabled boolean
+function Window:SetToggle(key, enabled)
+	setToggle(key, enabled)
+end
+
+---Open a page by name.
+---@param name string
+function Window:ShowPage(name)
+	showPage(name)
+end
+
+---Finish building: add Settings, restore the saved layout, open the first tab and load the autoload config.
+---Call this last. Returns the name of the config it loaded, if any.
+---@return string?
+function Window:Ready()
+	buildSettings(self)
+
+	if Library.settings.font ~= "Titillium" or Library.settings.fontScale ~= 100 then
+		queueApplyText()
+	end
+	defaultLayout = captureLayout()
+
+	local saved = readJson(paths.layout)
+
+	if saved then
+		applyLayout(saved)
+	end
+
+	refreshSettings()
+	refreshConfigList()
+
+	for _, section in ipairs(sectionList) do
+		local first = listSlots(section)[1]
+
+		for _, page in ipairs(pageList) do
+			if page.tab.slot == first and not currentPage then
+				showPage(page.name)
+			end
+		end
+	end
+
+	updateBadges()
+	tween(ui.windowScale, { Scale = ui.scale }, 0.38, Enum.EasingStyle.Back)
+
+	local autoload = getAutoload()
+
+	if autoload and loadConfig(autoload) then
+		refreshConfigList()
+
+		return autoload
+	end
+
+	refreshFooter()
+
+	return nil
+end
+
+---Remove the window and stop everything. Calls Library.onUnload once.
+function Window:Destroy()
+	if not Library.running then
+		return
+	end
+
+	Library.running = false
+	pointer.pending, pointer.drag = nil, nil
+
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+
+	table.clear(connections)
+
+	if ui.pulse then
+		ui.pulse:Cancel()
+	end
+
+	if screenGui then
+		screenGui:Destroy()
+		screenGui = nil
+	end
+
+	safeCall("onUnload", Library.onUnload)
+end
+
+---Create the window. Only one window per loaded copy of the library.
+---@param options table? title, subtitle, configFolder, toggles, settings, theme, look, key
+---@return table
+function Library.new(options)
+	options = options or {}
+
+	local folder = options.configFolder or "DeepVein"
+
+	paths.folder = folder
+	paths.configs = folder .. "/configs"
+	paths.autoload = folder .. "/autoload.txt"
+	paths.layout = folder .. "/layout.json"
+
+	-- Scripts can pass their own tables, so their loops read values without going through the library.
+	Library.toggles = options.toggles or Library.toggles
+	Library.settings = options.settings or Library.settings
+
+	local settings = Library.settings
+
+	settings.theme = THEMES[settings.theme] and settings.theme
+		or (THEMES[options.theme] and options.theme or "Obsidian")
+	settings.look = LOOKS[settings.look] and settings.look or (LOOKS[options.look] and options.look or "Soft")
+	settings.key = type(settings.key) == "string" and settings.key or options.key or "RightShift"
+	settings.font = FONT_ENUMS[settings.font] and settings.font or "Titillium"
+	settings.fontScale = type(settings.fontScale) == "number" and settings.fontScale or 100
+	settings.width = DEFAULT_SIZE.X
+	settings.height = DEFAULT_SIZE.Y
+	Library.running = true
+
+	buildWindow(options)
+
+	return setmetatable({}, Window)
+end
+
+-- Shared helpers for scripts.
+Library.setText = setText
+Library.setBar = setBar
+Library.setColor = setColor
+Library.fadeColor = fadeColor
+Library.caps = caps
+Library.theme = THEME
+Library.fonts = FONTS
+
+-- Re-apply Library.settings.font and Library.settings.fontScale after a script changes them.
+Library.applyText = queueApplyText
+
+---Get a theme color as a hex string, for rich text.
+---@param token string
+---@return string
+function Library.hex(token)
+	return hexOf(token)
+end
+
+Library.helpers = {
+	create = create,
+	text = text,
+	icon = icon,
+	style = style,
+	tween = tween,
+	hover = hover,
+	addPress = addPress,
+	textSize = textSize,
+}
+
+-- Return Library module.
+return Library
+end)()
+
+local __bundleModules = {}
+local __bundleCache = {}
+
+local function __bundleRequire(id)
+	local cached = __bundleCache[id]
+	if cached ~= nil then
+		return cached
+	end
+	local loader = __bundleModules[id]
+	if loader == nil then
+		error("bundle: no module " .. id, 2)
+	end
+	local result = loader()
+	__bundleCache[id] = result
+	return result
+end
+
+__bundleCache["@deepvein"] = DeepVein
+
+__bundleModules["games/animecrossover/animecrossover"] = function()
+--!strict
+-- Anime Crossover Defense:RE (tower defense), universe 5954484868: lobby 17399149936, matches 17399170300. the
+-- standalone build of interestng/sottoro game/animecrossover: every module here is a copy of that one, and this
+-- entry differs only in what it leaves out (sottoro's Performance box) and in what a teleport re-runs (the
+-- published file). checked live 2026-11-28
+
+local automationModule = __bundleRequire("games/animecrossover/run/automation")
+local joinerModule = __bundleRequire("games/animecrossover/lobby/joiner")
+local match = __bundleRequire("games/animecrossover/match")
+local panel = __bundleRequire("games/animecrossover/macro/panel")
+local sottoro = __bundleRequire("sottoro")
+local world = __bundleRequire("games/animecrossover/world")
+
+-- the published file, run again in the next server after every lobby <-> match teleport
+sottoro.SOURCE =
+	'loadstring(game:HttpGet("https://raw.githubusercontent.com/TrickyAH/Scripts/main/anime_crossover_defense.lua"))()'
+
+local hub = sottoro.init({
+	manifest = {
+		name = "Anime Crossover Defense",
+		status = "beta",
+		changelog = {
+			{
+				version = "0.1.0",
+				changes = {
+					"auto join story: a picked stage, or story progression up to a difficulty",
+					"macro record and play by wave, wave timing, money or time, stage macros, import and export",
+					"auto start, auto skip waves, next stage, replay or lobby when the run ends",
+				},
+			},
+		},
+	},
+	tabs = {
+		{ name = "Join", icon = "log-in" },
+		{ name = "Macro", icon = "clapperboard" },
+		{ name = "Run", icon = "flag" },
+		{ name = "Player", icon = "user" },
+	},
+})
+
+local ui = hub.ui
+local currentMatch = if world.isMatch() then match.new() else nil
+local folder = ui:folder()
+
+local function ready(fn: () -> ())
+	ui:onReady(fn)
+end
+
+local join = joinerModule.build({
+	join = ui:groupbox("Join", "left", "Auto join", "log-in"),
+	status = ui:groupbox("Join", "right", "Status", "activity"),
+}, {
+	jobs = hub.jobs,
+	notify = hub.notify,
+	ready = ready,
+})
+
+local macros = panel.build({
+	ui = ui,
+	jobs = hub.jobs,
+	notify = hub.notify,
+	match = currentMatch,
+	folder = folder,
+})
+
+local run = automationModule.build({
+	start = ui:groupbox("Run", "left", "Start", "play"),
+	waves = ui:groupbox("Run", "left", "Waves", "waves"),
+	finish = ui:groupbox("Run", "right", "When the run ends", "flag"),
+}, {
+	jobs = hub.jobs,
+	notify = hub.notify,
+	ready = ready,
+	match = currentMatch,
+})
+
+ui:sessionPanel("Player", "left")
+
+hub.maid:add(function()
+	for _, object in { join, macros, run } :: { any } do
+		pcall(object.destroy, object)
+	end
+	if currentMatch then
+		currentMatch:destroy()
+	end
+end)
+
+ui:onReady(function()
+	pcall(sottoro.reexec.queue, hub.capabilities.teleportQueue)
+end)
+
+ui:finish()
+
+return hub
+end
+
+__bundleModules["games/animecrossover/world"] = function()
+--!strict
+-- every handle into Anime Crossover Defense:RE (universe 5954484868, Fish Bean Studio): lobby 17399149936,
+-- matches in 17399170300 ("Play Level"). plain RemoteEvents / RemoteFunctions under ReplicatedStorage, no network
+-- library. call shapes below are the game's own call sites (UnitGameplayActions, PlayContext, TeleportRoomContext,
+-- EndOfGame, StartNextWaveContext), each checked live on 2026-11-28, place version 512 (lobby)
+--
+-- never touched: DevProducts.*, Settings.Surrender, the Studio-only UnitBenchmarkRemote
+
+local sottoro = __bundleRequire("sottoro")
+
+local guard = sottoro.guard
+local services = sottoro.services
+
+local world = {}
+
+world.LOBBY_PLACE = 17399149936
+world.MATCH_PLACE = 17399170300
+
+local ReplicatedStorage = services.get("ReplicatedStorage")
+
+local cache: { [string]: any } = {}
+
+local function find(path: { string }): Instance?
+	local node: Instance? = ReplicatedStorage
+	for _, name in path do
+		node = node and node:FindFirstChild(name)
+	end
+	return node
+end
+
+local function module(name: string, path: { string }): any?
+	if cache[name] ~= nil then
+		return cache[name]
+	end
+	local node = find(path)
+	if not node then
+		return nil
+	end
+	local ok, result = guard.callNow(require, node)
+	if ok and type(result) == "table" then
+		cache[name] = result
+		return result
+	end
+	return nil
+end
+
+local function remote(path: { string }): any?
+	return find(path)
+end
+
+local function valueOf(parent: Instance?, name: string): any
+	local node = parent and parent:FindFirstChild(name)
+	return node and (node :: any).Value
+end
+
+function world.localPlayer(): Player
+	return services.get("Players").LocalPlayer
+end
+
+function world.isLobby(): boolean
+	return game.PlaceId == world.LOBBY_PLACE
+end
+
+function world.isMatch(): boolean
+	return game.PlaceId == world.MATCH_PLACE
+end
+
+function world.stageInfo(): any?
+	return module("StageInfo", { "ModuleScripts", "StageInfo" })
+end
+
+function world.unitInfo(): any?
+	return module("UnitInfo", { "ModuleScripts", "UnitInfo" })
+end
+
+function world.root(): BasePart?
+	local character = world.localPlayer().Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	return if root and root:IsA("BasePart") then root else nil
+end
+
+-- lobby ------------------------------------------------------------------------------------------------------
+
+type Stage = {
+	world: string,
+	stage: string,
+	id: string,
+	name: string,
+	worldName: string,
+	worldNumber: number,
+	-- 1..3 story, 4 is the infinite stage
+	number: number,
+	infinite: boolean,
+}
+
+-- StageInfo.Story[WorldN].Stages[StageN] = { StageID, Name, StageType, ... }, World1..World7 with 3 story stages
+-- and an infinite Stage4 each. sorted world then stage
+function world.storyStages(): { Stage }
+	local info = world.stageInfo()
+	local out: { Stage } = {}
+	if not info or type(info.Story) ~= "table" then
+		return out
+	end
+	for worldKey, worldData in info.Story do
+		if type(worldData) == "table" and type(worldData.Stages) == "table" then
+			for stageKey, stage in worldData.Stages do
+				if type(stage) == "table" and type(stage.StageID) == "string" then
+					table.insert(out, {
+						world = worldKey,
+						stage = stageKey,
+						id = stage.StageID,
+						name = tostring(stage.Name or stage.StageID),
+						worldName = tostring(worldData.Name or worldKey),
+						worldNumber = tonumber(worldData.WorldNumber) or tonumber(string.match(worldKey, "%d+")) or 0,
+						number = tonumber(string.match(stageKey, "%d+")) or 0,
+						infinite = stage.Infinity == true or stage.StageType == "Infinity",
+					})
+				end
+			end
+		end
+	end
+	table.sort(out, function(a, b)
+		if a.worldNumber ~= b.worldNumber then
+			return a.worldNumber < b.worldNumber
+		end
+		return a.number < b.number
+	end)
+	return out
+end
+
+-- DIFFICULTY_PROGRESSION.Story.Order: Normal, Hard, Extreme, Nightmare (Nightmare needs the commander line)
+function world.difficulties(): { string }
+	local info = world.stageInfo()
+	local order = info
+		and info.DIFFICULTY_PROGRESSION
+		and info.DIFFICULTY_PROGRESSION.Story
+		and info.DIFFICULTY_PROGRESSION.Story.Order
+	if type(order) == "table" then
+		return table.clone(order)
+	end
+	return { "Normal", "Hard", "Extreme", "Nightmare" }
+end
+
+-- PlayContext:36 GivePlayerData:InvokeServer("StoryDiffCleared") -> { [stageId] = highest difficulty cleared }
+function world.storyCleared(): { [string]: string }?
+	local fn = remote({ "RemoteFunctions", "GivePlayerData" })
+	if not fn then
+		return nil
+	end
+	local ok, answer = guard.call(fn.InvokeServer, fn, "StoryDiffCleared")
+	if not ok then
+		return nil
+	end
+	return if type(answer) == "table" then answer else {}
+end
+
+-- the player's chamber (an ObjectValue the server sets once the room's hitbox is touched)
+local function chamberValue(): ObjectValue?
+	local holder = world.localPlayer():FindFirstChild("TeleportValue")
+	local value = holder and holder:FindFirstChild("Chamber")
+	return if value and value:IsA("ObjectValue") then value else nil
+end
+
+function world.chamber(): Instance?
+	local value = chamberValue()
+	return value and value.Value
+end
+
+-- Workspace.TeleportRoomStory.Teleporters.Story: 8 rooms, each with Values.ChamberStatus (0 free, 1 owned,
+-- 2 stage picked), Values.OwnerName and a HitBox part
+function world.freeStoryRoom(): Instance?
+	local hub = workspace:FindFirstChild("TeleportRoomStory")
+	local teleporters = hub and hub:FindFirstChild("Teleporters")
+	local rooms = teleporters and teleporters:FindFirstChild("Story")
+	if not rooms then
+		return nil
+	end
+	for _, room in rooms:GetChildren() do
+		local values = room:FindFirstChild("Values")
+		if
+			values
+			and room:FindFirstChild("HitBox")
+			and valueOf(values, "ChamberStatus") == 0
+			and valueOf(values, "OwnerName") == ""
+		then
+			return room
+		end
+	end
+	return nil
+end
+
+-- the room flow, verified live 2026-11-28 on w01s01 Normal: standing on a free room's HitBox makes the server
+-- set TeleportValue.Chamber (and fire EnterChamber), SelectStage(world, stage, stageId, difficulty) sets
+-- ChamberStatus 2, StartTeleport() sends the party. SelectStage without a room is ignored silently
+function world.enterRoom(room: Instance): boolean
+	local root = world.root()
+	local hitbox = room:FindFirstChild("HitBox")
+	if not root or not hitbox or not hitbox:IsA("BasePart") then
+		return false
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = hitbox.CFrame
+	return true
+end
+
+function world.selectStage(stage: Stage, difficulty: string): boolean
+	local event = remote({ "RemoteEvents", "Teleporters", "SelectStage" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, stage.world, stage.stage, stage.id, difficulty))
+end
+
+function world.startTeleport(): boolean
+	local event = remote({ "RemoteEvents", "Teleporters", "StartTeleport" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event))
+end
+
+-- TeleportRoomContext:314 ExitChamber:InvokeServer() -> ok, position to stand on
+function world.exitRoom(): boolean
+	local fn = remote({ "RemoteFunctions", "Teleporters", "ExitChamber" })
+	if not fn then
+		return false
+	end
+	local ok, left, position = guard.call(fn.InvokeServer, fn)
+	if ok and left and typeof(position) == "Vector3" then
+		local root = world.root()
+		if root then
+			root.CFrame = CFrame.new(position)
+		end
+		pcall(function()
+			world.localPlayer().CameraMinZoomDistance = 0
+			workspace.CurrentCamera.CameraType = Enum.CameraType.Custom
+		end)
+	end
+	return ok and left == true
+end
+
+function world.roomStatus(room: Instance): (number?, string?)
+	local values = room:FindFirstChild("Values")
+	return valueOf(values, "ChamberStatus"), valueOf(values, "StageID")
+end
+
+-- match state ------------------------------------------------------------------------------------------------
+
+local function gameRules(): Instance?
+	return find({ "ReplicatedInfoFolder", "GameRules" })
+end
+
+function world.gameRule(name: string): any
+	return valueOf(gameRules(), name)
+end
+
+function world.wave(): number
+	local rules = gameRules()
+	return tonumber(valueOf(rules and rules:FindFirstChild("TotalWaves"), "CurrentWave")) or 0
+end
+
+function world.totalWaves(): number
+	return tonumber(valueOf(gameRules(), "TotalWaves")) or 0
+end
+
+function world.lives(): number
+	local rules = gameRules()
+	return tonumber(valueOf(rules and rules:FindFirstChild("TotalLives"), "CurrentLives")) or 0
+end
+
+function world.stageId(): string?
+	local id = valueOf(gameRules(), "StageID")
+	return if type(id) == "string" and id ~= "" then id else nil
+end
+
+function world.gamemode(): string?
+	local mode = valueOf(gameRules(), "Gamemode")
+	return if type(mode) == "string" then mode else nil
+end
+
+function world.difficulty(): string?
+	local rules = gameRules()
+	local value = valueOf(rules and rules:FindFirstChild("Difficulties"), "Difficulty")
+	return if type(value) == "string" then value else nil
+end
+
+function world.money(): number
+	return tonumber(valueOf(world.localPlayer():FindFirstChild("leaderstats"), "Coins")) or 0
+end
+
+-- GameRules.StartNextWave.Countdown is above 0 while a vote to start the next wave is open
+function world.voteOpen(): boolean
+	local rules = gameRules()
+	return (tonumber(valueOf(rules and rules:FindFirstChild("StartNextWave"), "Countdown")) or 0) > 0
+end
+
+-- MatchLifecycleEvent's MatchId attribute rises on every in place reset (replay, next stage)
+function world.matchId(): number
+	local event = remote({ "RemoteEvents", "MatchLifecycleEvent" })
+	return tonumber(event and event:GetAttribute("MatchId")) or 0
+end
+
+type Slot = {
+	key: string,
+	unitId: string,
+	modelId: string,
+	placements: number,
+	placed: number,
+	placeCostModifier: number,
+	upgradeCostModifier: number,
+}
+
+-- LocalPlayer.UnitsSlotModifiers."1".."7" (and "0"): UnitID, UnitModelID (unit id + shiny id, u004001s0),
+-- Placements (cap), attribute PlacedUnits. slot keys are strings: PlaceUnit was sent "2" live
+function world.slots(): { Slot }
+	local out: { Slot } = {}
+	local folder = world.localPlayer():FindFirstChild("UnitsSlotModifiers")
+	if not folder then
+		return out
+	end
+	for _, slot in folder:GetChildren() do
+		local unitId = valueOf(slot, "UnitID")
+		if type(unitId) == "string" and unitId ~= "" then
+			table.insert(out, {
+				key = slot.Name,
+				unitId = unitId,
+				modelId = tostring(valueOf(slot, "UnitModelID") or unitId),
+				placements = tonumber(valueOf(slot, "Placements")) or 0,
+				placed = tonumber(slot:GetAttribute("PlacedUnits")) or 0,
+				placeCostModifier = tonumber(valueOf(slot, "PlaceCostModifier")) or 1,
+				upgradeCostModifier = tonumber(valueOf(slot, "UpgradeCostModifier")) or 1,
+			})
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.key < b.key
+	end)
+	return out
+end
+
+function world.slotFor(unitId: string): Slot?
+	for _, slot in world.slots() do
+		if slot.unitId == unitId then
+			return slot
+		end
+	end
+	return nil
+end
+
+-- UnitInfo[id].PlaceCost, scaled by the slot's modifier and GameRules.Costs (750 start coins, 120 for Ichytoe
+-- live with every modifier 1)
+function world.placeCost(slot: Slot): number?
+	local info = world.unitInfo()
+	local unit = info and info[slot.unitId]
+	local cost = unit and tonumber(unit.PlaceCost)
+	if not cost then
+		return nil
+	end
+	return cost * slot.placeCostModifier * (tonumber(world.gameRule("Costs")) or 1)
+end
+
+function world.hmrpHeight(unitId: string): number
+	local info = world.unitInfo()
+	local unit = info and info[unitId]
+	return tonumber(unit and unit.HMRPHeight) or 0
+end
+
+-- placed models live at workspace.Units.<folder>.<model>, each with Values.PlayerID, UnitID, SlotNumber,
+-- HMRPOrigin (the root position the place call was sent), Targeting, Sold, UpgradeValues.Path1Upgrades/...
+function world.isMine(model: Instance): boolean
+	local values = model:FindFirstChild("Values")
+	return valueOf(values, "PlayerID") == world.localPlayer().UserId
+end
+
+function world.myUnits(): { Model }
+	local out: { Model } = {}
+	local folder = workspace:FindFirstChild("Units")
+	if not folder then
+		return out
+	end
+	for _, holder in folder:GetChildren() do
+		for _, model in holder:GetChildren() do
+			if model:IsA("Model") and model:FindFirstChild("Values") and world.isMine(model) then
+				table.insert(out, model)
+			end
+		end
+	end
+	return out
+end
+
+function world.unitValue(model: Instance, name: string): any
+	return valueOf(model:FindFirstChild("Values"), name)
+end
+
+function world.alive(model: Instance?): boolean
+	return model ~= nil and model.Parent ~= nil and world.unitValue(model, "Sold") ~= true
+end
+
+-- UpgradeValues.Path<n>Upgrades starts at 1 and is the next upgrade's index: upgrading path 1 once on a fresh
+-- Ichytoe took Upgrade1's 250 coins and moved it to 2
+function world.upgradeLevel(model: Instance, path: number): number
+	local values = model:FindFirstChild("Values")
+	local upgrades = values and values:FindFirstChild("UpgradeValues")
+	return tonumber(valueOf(upgrades, "Path" .. path .. "Upgrades")) or 1
+end
+
+-- the cost of the next upgrade on a path, nil at the path's last upgrade
+function world.upgradeCost(model: Instance, path: number): number?
+	local unitId = world.unitValue(model, "UnitID")
+	local info = world.unitInfo()
+	local unit = info and type(unitId) == "string" and info[unitId]
+	local pathData = unit and unit["Path" .. path]
+	if type(pathData) ~= "table" then
+		return nil
+	end
+	local level = world.upgradeLevel(model, path)
+	local total = tonumber(unit["Path" .. path .. "TotalUpgrades"])
+	if total and level > total then
+		return nil
+	end
+	local upgrade = pathData["Upgrade" .. level]
+	local cost = type(upgrade) == "table" and tonumber(upgrade.Cost)
+	if not cost then
+		return nil
+	end
+	local slot = world.slotFor(unitId)
+	return cost * (if slot then slot.upgradeCostModifier else 1) * (tonumber(world.gameRule("Costs")) or 1)
+end
+
+-- calls ---------------------------------------------------------------------------------------------------------
+
+-- UnitGameplayActions:1422 PlaceUnit:InvokeServer(slot, modelId, unitId, rootPosition): rootPosition is the
+-- raycast hit on a PlaceGround / PlaceAir part plus UnitInfo.HMRPHeight. answers (true, _, model) live; a short
+-- answer is (false, message). without the coins the server queues a "Phantom" unit that places itself later
+function world.place(slot: Slot, position: Vector3): (Model?, string?)
+	local fn = remote({ "RemoteFunctions", "PlaceUnitFunctions", "PlaceUnit" })
+	if not fn then
+		return nil, "no place remote"
+	end
+	local ok, placed, message, model = guard.call(fn.InvokeServer, fn, slot.key, slot.modelId, slot.unitId, position)
+	if not ok then
+		return nil, tostring(placed)
+	end
+	if placed ~= true then
+		return nil, tostring(message or "refused")
+	end
+	if typeof(model) == "Instance" and model:IsA("Model") then
+		return model, nil
+	end
+	return nil, "placed but no model came back"
+end
+
+-- UnitGameplayActions:1554 UpgradeUnit:InvokeServer(model, path) with path 1 (top) or 2 (bottom), as the
+-- KeyUpgradeTopPath / KeyUpgradeBottomPath hotkeys send. success is read from the level counter: the answer's
+-- message was "Upgrade Path is locked!" on an upgrade that went through
+function world.upgrade(model: Instance, path: number): (boolean, string?)
+	local fn = remote({ "RemoteFunctions", "UpgradeUnitFunctions", "UpgradeUnit" })
+	if not fn then
+		return false, "no upgrade remote"
+	end
+	local before = world.upgradeLevel(model, path)
+	local ok, accepted, message = guard.call(fn.InvokeServer, fn, model, path)
+	if not ok then
+		return false, tostring(accepted)
+	end
+	if world.upgradeLevel(model, path) > before then
+		return true, nil
+	end
+	local rose = sottoro.await.when(function()
+		return world.upgradeLevel(model, path) > before
+	end, 1)
+	if rose then
+		return true, nil
+	end
+	return false, tostring(message or (if accepted then "no change" else "refused"))
+end
+
+-- UnitGameplayActions:1592 SellUnit:FireServer(model); 25% back (GameRules.SellBackPercentage)
+function world.sell(model: Instance): boolean
+	local event = remote({ "RemoteEvents", "ChangeUnitRemoteEvents", "SellUnit" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, model))
+end
+
+-- GameInfo's "Right" cycle, the order ChangeTargeting("Right", model) steps through
+world.TARGET_ORDER = { "First", "Last", "Strongest", "Weakest", "Closest", "Farthest" }
+
+-- UnitGameplayActions:1662 ChangeTargeting:FireServer(direction, model), direction "Left" or "Right"
+function world.cycleTarget(model: Instance, direction: string): boolean
+	local event = remote({ "RemoteEvents", "ChangeUnitRemoteEvents", "ChangeTargeting" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, direction, model))
+end
+
+-- steps Right until the unit's Targeting reads mode; false when it never does
+function world.setTarget(model: Instance, mode: string): boolean
+	for _ = 1, #world.TARGET_ORDER do
+		if world.unitValue(model, "Targeting") == mode then
+			return true
+		end
+		local before = world.unitValue(model, "Targeting")
+		world.cycleTarget(model, "Right")
+		sottoro.await.when(function()
+			return world.unitValue(model, "Targeting") ~= before
+		end, 1.5)
+	end
+	return world.unitValue(model, "Targeting") == mode
+end
+
+-- StartNextWaveContext: StartNextWave:FireServer() both readies wave 1 and votes to skip to the next wave
+function world.startNextWave(): boolean
+	local event = remote({ "RemoteEvents", "EnemyRemoteEvents", "StartNextWave" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event))
+end
+
+-- EndOfGame:240 PostEndGameClient:FireServer(choice): "replay" and "nextLevel" reset the match in place
+-- (MatchId 1 -> 2 live), "backToLobby" teleports
+function world.endVote(choice: string): boolean
+	local event = remote({ "RemoteEvents", "UIRemoteEvents", "PostEndGameClient" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, choice))
+end
+
+-- EndOfGameContext:32 EndGame.OnClientEvent(won, thereIsANextLevel)
+function world.endGameEvent(): RemoteEvent?
+	local event = remote({ "RemoteEvents", "UIRemoteEvents", "EndGame" })
+	return if event and event:IsA("RemoteEvent") then event else nil
+end
+
+return world
+end
+
+__bundleModules["sottoro"] = function()
+--!strict
+-- Sottoro module: the slice of the sottoro hub framework the Anime Crossover Defense game modules use (ui, jobs,
+-- notify, maid, guard, await, services, files, capability, reexec), rebuilt on the DeepVein window library so the
+-- game ships on its own without the private sottoro hub. the game modules under games/animecrossover are copies of
+-- interestng/sottoro game/animecrossover and must keep working unchanged on top of this file
+--
+-- settings live in <FOLDER>/state.json, written whenever they change and loaded before the window is built, so a
+-- teleport between the lobby and a match keeps every toggle without picking an autoload config
+local sottoro = {}
+
+---@module UI.DeepVein
+local Library = __bundleRequire("@deepvein")
+
+-- Constants.
+local FOLDER = "AnimeCrossover"
+local STATE_FILE = FOLDER .. "/state.json"
+local POLL = 0.1
+local SAVE_EVERY = 1
+local ERROR_COOLDOWN = 5
+local CALL_TIMEOUT = 10
+local NOTIFY_SECONDS = 4
+local LONG_CHOICE = 18
+local CONFIRM_SECONDS = 2
+local TAB_ICONS: { [string]: string } = {
+	["log-in"] = "external-link",
+	clapperboard = "file-text",
+	flag = "star",
+	user = "settings",
+}
+
+-- Services.
+local runService = game:GetService("RunService")
+local playersService = game:GetService("Players")
+local starterGui = game:GetService("StarterGui")
+local httpService = game:GetService("HttpService")
+
+-- Errors already reported, by label, so one broken loop can't flood the console.
+local lastErrors: { [string]: number } = {}
+
+---Run a function and warn with a label when it errors, at most once per ERROR_COOLDOWN.
+local function protected(label: string, fn: (...any) -> ...any, ...: any): boolean
+	local ok, message = pcall(fn, ...)
+	if not ok then
+		local now = os.clock()
+		if now - (lastErrors[label] or -math.huge) >= ERROR_COOLDOWN then
+			lastErrors[label] = now
+			warn(string.format("[Anime Crossover] %s: %s", label, tostring(message)))
+		end
+	end
+
+	return ok
+end
+
+-- services ------------------------------------------------------------------------------------------------------
+
+local serviceCache: { [string]: any } = {}
+
+sottoro.services = {
+	---Get a service, cloned with cloneref when the executor has it.
+	get = function(name: string): any
+		local cached = serviceCache[name]
+		if cached then
+			return cached
+		end
+		local service = game:GetService(name)
+		if cloneref then
+			service = cloneref(service)
+		end
+		serviceCache[name] = service
+		return service
+	end,
+}
+
+-- guard ---------------------------------------------------------------------------------------------------------
+
+---@note: requiring some game modules or calling some game functions drops the calling thread's permissions, and the
+---next UI write then fails with "lacking capability". those run on a thread of their own.
+local function isolated(fn: (...any) -> ...any, ...: any): (boolean, ...any)
+	local result: { any }? = nil
+	local args = table.pack(...)
+
+	task.spawn(function()
+		result = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+	end)
+
+	while result == nil do
+		task.wait()
+	end
+
+	local packed = result :: any
+	return table.unpack(packed, 1, packed.n)
+end
+
+sottoro.guard = {
+	---Call a function that is not expected to yield; require runs isolated.
+	callNow = function(fn: any, ...: any): (boolean, ...any)
+		if fn == require then
+			return isolated(require, ...)
+		end
+		if type(fn) ~= "function" and not (type(fn) == "table" and getmetatable(fn)) then
+			return false, "not callable"
+		end
+		return pcall(fn, ...)
+	end,
+
+	---Call a function that may yield, such as a server request, giving up after CALL_TIMEOUT seconds.
+	call = function(fn: any, ...: any): (boolean, ...any)
+		if type(fn) ~= "function" and not (type(fn) == "table" and getmetatable(fn)) then
+			return false, "not callable"
+		end
+		local args = table.pack(...)
+		local result: { any }? = nil
+		local thread = task.spawn(function()
+			result = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+		end)
+		local started = os.clock()
+		while result == nil and os.clock() - started < CALL_TIMEOUT do
+			task.wait()
+		end
+		if result == nil then
+			pcall(task.cancel, thread)
+			return false, "timed out"
+		end
+		local packed = result :: any
+		return table.unpack(packed, 1, packed.n)
+	end,
+}
+
+-- await ---------------------------------------------------------------------------------------------------------
+
+type AwaitOptions = { interval: number?, abort: (() -> boolean)? }
+
+local function aborted(options: AwaitOptions?): boolean
+	local abort = options and options.abort
+	if abort == nil then
+		return false
+	end
+	local ok, result = pcall(abort)
+	return ok and result == true
+end
+
+local await = {}
+
+---Wait until a condition holds. True once it does, false on timeout or abort; a throwing condition counts as false.
+function await.when(condition: () -> boolean, timeout: number, options: AwaitOptions?): boolean
+	local started = os.clock()
+	local interval = (options and options.interval) or 0.1
+	while true do
+		local ok, result = pcall(condition)
+		if ok and result then
+			return true
+		end
+		if os.clock() - started >= timeout or aborted(options) then
+			return false
+		end
+		task.wait(interval)
+	end
+end
+
+---Wait a number of seconds. False when aborted early.
+function await.seconds(seconds: number, options: AwaitOptions?): boolean
+	local started = os.clock()
+	while os.clock() - started < seconds do
+		if aborted(options) then
+			return false
+		end
+		task.wait(math.min(0.1, math.max(seconds - (os.clock() - started), 0)))
+	end
+	return true
+end
+
+sottoro.await = await
+
+-- files ---------------------------------------------------------------------------------------------------------
+
+local function ensureFolder(path: string)
+	local folder = string.match(path, "^(.*)/[^/]+$")
+	if not folder or folder == "" then
+		return
+	end
+	local built = ""
+	for part in string.gmatch(folder, "[^/]+") do
+		built = if built == "" then part else built .. "/" .. part
+		if not isfolder(built) then
+			makefolder(built)
+		end
+	end
+end
+
+sottoro.files = {
+	---The executor's file store, or nil when it has none.
+	detect = function(): any?
+		if not (readfile and writefile and isfile and listfiles and makefolder and isfolder) then
+			return nil
+		end
+		return {
+			read = function(path: string): string?
+				local ok, text = pcall(function()
+					return if isfile(path) then readfile(path) else nil
+				end)
+				return if ok then text else nil
+			end,
+			write = function(path: string, contents: string): boolean
+				return (pcall(function()
+					ensureFolder(path)
+					writefile(path, contents)
+				end))
+			end,
+			exists = function(path: string): boolean
+				local ok, found = pcall(isfile, path)
+				return ok and found == true
+			end,
+			delete = function(path: string): boolean
+				return (pcall(delfile, path))
+			end,
+			list = function(folder: string): { string }
+				local ok, found = pcall(function()
+					return if isfolder(folder) then listfiles(folder) else {}
+				end)
+				return if ok and type(found) == "table" then found else {}
+			end,
+		}
+	end,
+}
+
+-- capability ----------------------------------------------------------------------------------------------------
+
+local capabilities = {
+	teleportQueue = queue_on_teleport or (syn and syn.queue_on_teleport) or nil,
+	clipboard = function(text: string): boolean
+		local copy = setclipboard or toclipboard
+		if not copy then
+			return false
+		end
+		return (pcall(copy, text))
+	end,
+}
+
+sottoro.capability = {
+	get = function(): any
+		return capabilities
+	end,
+}
+
+-- reexec --------------------------------------------------------------------------------------------------------
+
+-- the executor keeps queued code until the next teleport, so queueing twice in one server would run the hub twice
+local queuedThisServer = false
+
+sottoro.reexec = {
+	---Queue this script to run again in the next server. getgenv().AnimeCrossoverSource overrides what runs, which
+	---local testing uses to stay on a local file.
+	queue = function(queue: any): boolean
+		if queuedThisServer or type(queue) ~= "function" then
+			return false
+		end
+		local source = getgenv and getgenv().AnimeCrossoverSource
+		if type(source) ~= "string" or source == "" then
+			source = sottoro.SOURCE
+		end
+		if type(source) ~= "string" or source == "" then
+			return false
+		end
+		local ok = pcall(queue, source)
+		queuedThisServer = ok
+		return ok
+	end,
+}
+
+-- what the published file re-runs after a teleport; set by the entry before init
+sottoro.SOURCE = nil :: string?
+
+-- jobs ----------------------------------------------------------------------------------------------------------
+
+local function newJobs()
+	local threads: { [string]: thread } = {}
+	local jobs = {}
+
+	function jobs:busy(name: string): boolean
+		local thread = threads[name]
+		return thread ~= nil and coroutine.status(thread) ~= "dead"
+	end
+
+	---Start a job unless one of the same name is still running. False when it was not started.
+	function jobs:run(name: string, fn: () -> ()): boolean
+		if jobs:busy(name) then
+			return false
+		end
+		threads[name] = task.spawn(protected, name, fn)
+		return true
+	end
+
+	function jobs:cancel(name: string)
+		local thread = threads[name]
+		threads[name] = nil
+		if thread and thread ~= coroutine.running() and coroutine.status(thread) == "suspended" then
+			pcall(task.cancel, thread)
+		end
+	end
+
+	function jobs:destroy()
+		for name in threads do
+			jobs:cancel(name)
+		end
+	end
+
+	return jobs
+end
+
+-- state ---------------------------------------------------------------------------------------------------------
+
+local function loadState(): ({ [string]: any }, { [string]: any })
+	local ok, saved = pcall(function()
+		if isfile and isfile(STATE_FILE) then
+			return httpService:JSONDecode(readfile(STATE_FILE))
+		end
+		return nil
+	end)
+	local toggles = if ok and type(saved) == "table" and type(saved.toggles) == "table" then saved.toggles else {}
+	local settings = if ok and type(saved) == "table" and type(saved.settings) == "table" then saved.settings else {}
+	return toggles, settings
+end
+
+-- ui ------------------------------------------------------------------------------------------------------------
+
+---Make a DeepVein key from the tab, card and the module's own key.
+local function keyFor(tab: string, card: string, key: string): string
+	return (string.gsub(tab .. "_" .. card .. "_" .. key, "[^%w_]", ""))
+end
+
+---Build the hub.
+---@param spec table manifest, tabs
+function sottoro.init(spec: any): any
+	local previous = shared.AnimeCrossoverHub
+	if type(previous) == "table" and type(previous.unload) == "function" then
+		pcall(previous.unload)
+	end
+
+	local manifest = spec.manifest or {}
+	local latest = manifest.changelog and manifest.changelog[1]
+	local savedToggles, savedSettings = loadState()
+
+	local window = Library.new({
+		title = manifest.name or "Script",
+		subtitle = latest and ("v" .. latest.version) or nil,
+		configFolder = FOLDER,
+		toggles = savedToggles,
+		settings = savedSettings,
+	})
+
+	local jobs = newJobs()
+	local cleanups: { () -> () } = {}
+	local connections: { RBXScriptConnection } = {}
+	local readyCallbacks: { () -> () } = {}
+	local pendingLabels: { [any]: string } = {}
+	-- keys left out of state.json (live readouts, one-shot actions, bindings shown from their own file)
+	local ignored: { [string]: boolean } = {}
+	-- toggles and options whose changes reach callbacks, polled every POLL seconds
+	local watchedToggles: { { key: string, last: boolean, listeners: { (boolean) -> () } } } = {}
+	local watchedOptions: { { key: string, last: any, listeners: { (any) -> () } } } = {}
+	local inputs: { { box: TextBox, key: string } } = {}
+	local pages: { [string]: any } = {}
+	local tabOrder: { string } = {}
+	local tabIcons: { [string]: string } = {}
+	local finished = false
+	local hub: any = {}
+
+	for _, tab in spec.tabs or {} do
+		table.insert(tabOrder, tab.name)
+		tabIcons[tab.name] = TAB_ICONS[tab.icon] or "star"
+	end
+
+	---Get a page, creating every earlier tab first so tabs keep their order.
+	local function page(name: string): any
+		if pages[name] then
+			return pages[name]
+		end
+		for _, tabName in tabOrder do
+			if pages[tabName] == nil then
+				pages[tabName] = window:AddPage(tabName, { icon = tabIcons[tabName] or "star" })
+			end
+			if tabName == name then
+				break
+			end
+		end
+		if pages[name] == nil then
+			pages[name] = window:AddPage(name, { icon = "star" })
+		end
+		return pages[name]
+	end
+
+	local function newBox(tabName: string, card: any, cardTitle: string): any
+		local box = { toggles = {}, options = {} }
+
+		function box:toggle(key: string, info: any)
+			local full = keyFor(tabName, cardTitle, key)
+			if info.ignore then
+				ignored[full] = true
+				Library.toggles[full] = nil
+			end
+			card:AddToggle(full, info.Text, info.Tooltip, info.Default == true)
+
+			local entry = { key = full, last = false, listeners = {} }
+			if info.Callback then
+				table.insert(entry.listeners, info.Callback)
+			end
+			table.insert(watchedToggles, entry)
+
+			local control = setmetatable({}, {
+				__index = function(_, field)
+					if field == "Value" then
+						return Library.toggles[full] == true
+					end
+					return nil
+				end,
+			})
+			function control:SetValue(value: boolean)
+				protected("toggle " .. full, window.SetToggle, window, full, value == true)
+			end
+			function control:OnChanged(fn: (boolean) -> ())
+				table.insert(entry.listeners, fn)
+			end
+			box.toggles[key] = control
+			return control
+		end
+
+		function box:dropdown(key: string, info: any)
+			local full = keyFor(tabName, cardTitle, key)
+			if info.ignore then
+				ignored[full] = true
+				Library.settings[full] = nil
+			end
+			local choices: { string } = table.clone(info.Values or {})
+			local saved = Library.settings[full]
+			-- a saved pick missing from a list built from files or the game is kept, not dropped
+			if type(saved) == "string" and saved ~= "" and not table.find(choices, saved) then
+				table.insert(choices, saved)
+			end
+			local long = false
+			for _, choice in choices do
+				if #tostring(choice) > LONG_CHOICE then
+					long = true
+				end
+			end
+			local handle = card:AddChips({
+				{
+					name = info.Text,
+					key = full,
+					choices = choices,
+					defaults = info.Default,
+					single = true,
+				},
+			}, {
+				label = info.Text,
+				columns = if long then 1 else 2,
+				summary = function()
+					local value = Library.settings[full]
+					return if type(value) == "string" then value else "None"
+				end,
+			})
+
+			local entry = { key = full, last = Library.settings[full], listeners = {} }
+			table.insert(watchedOptions, entry)
+
+			local control: any = {}
+			setmetatable(control, {
+				__index = function(_, field)
+					if field == "Value" then
+						return Library.settings[full]
+					elseif field == "Values" then
+						return choices
+					end
+					return nil
+				end,
+			})
+			function control:SetValues(values: { string })
+				local merged = table.clone(values)
+				local current = Library.settings[full]
+				if type(current) == "string" and current ~= "" and not table.find(merged, current) then
+					table.insert(merged, current)
+				end
+				choices = merged
+				protected("dropdown " .. full, handle.SetChoices, handle, merged)
+			end
+			function control:SetValue(value: any)
+				if type(value) == "string" and not table.find(choices, value) then
+					table.insert(choices, value)
+				end
+				Library.settings[full] = value
+				protected("dropdown " .. full, handle.SetChoices, handle, choices)
+			end
+			function control:OnChanged(fn: (any) -> ())
+				table.insert(entry.listeners, fn)
+			end
+			box.options[key] = control
+			return control
+		end
+
+		function box:slider(key: string, info: any)
+			local full = keyFor(tabName, cardTitle, key)
+			local rounding = info.Rounding or 0
+			-- DeepVein sliders hold whole numbers: a decimal slider in seconds becomes one in milliseconds
+			local scale, suffix = 1, info.Suffix or ""
+			if rounding > 0 then
+				if suffix == "s" then
+					scale, suffix = 1000, "ms"
+				else
+					scale = 10 ^ rounding
+				end
+			end
+			card:AddSlider(
+				full,
+				info.Text,
+				{ math.floor(info.Min * scale + 0.5), math.floor(info.Max * scale + 0.5) },
+				suffix,
+				math.floor((info.Default or info.Min) * scale + 0.5),
+				nil,
+				{ input = true }
+			)
+			local control = setmetatable({}, {
+				__index = function(_, field)
+					if field == "Value" then
+						return (tonumber(Library.settings[full]) or info.Default or info.Min) / scale
+					end
+					return nil
+				end,
+			})
+			box.options[key] = control
+			return control
+		end
+
+		function box:input(key: string, info: any)
+			local full = keyFor(tabName, cardTitle, key)
+			if info.ignore then
+				ignored[full] = true
+				Library.settings[full] = nil
+			end
+			if type(Library.settings[full]) ~= "string" then
+				Library.settings[full] = info.Default or ""
+			end
+			if info.Text then
+				card:AddText(info.Text, { size = 12 })
+			end
+			local textBox: TextBox = card:AddInput(info.Placeholder or "")
+			textBox.Text = Library.settings[full]
+			table.insert(
+				connections,
+				textBox:GetPropertyChangedSignal("Text"):Connect(function()
+					Library.settings[full] = textBox.Text
+				end)
+			)
+			table.insert(
+				connections,
+				textBox.FocusLost:Connect(function(enterPressed: boolean)
+					Library.settings[full] = textBox.Text
+					if info.Callback and (enterPressed or not info.Finished) then
+						task.spawn(protected, cardTitle .. " " .. key, info.Callback, textBox.Text)
+					end
+				end)
+			)
+			table.insert(inputs, { box = textBox, key = full })
+			local control = setmetatable({}, {
+				__index = function(_, field)
+					if field == "Value" then
+						local value = Library.settings[full]
+						return if type(value) == "string" then value else ""
+					end
+					return nil
+				end,
+			})
+			function control:SetValue(value: string)
+				Library.settings[full] = value
+				textBox.Text = value
+			end
+			box.options[key] = control
+			return control
+		end
+
+		function box:button(text: string, callback: () -> (), _tooltip: string?, doubleClick: boolean?)
+			local armedAt = -math.huge
+			card:AddButton(text, function()
+				if doubleClick then
+					local now = os.clock()
+					if now - armedAt > CONFIRM_SECONDS then
+						armedAt = now
+						hub.notify(text, "Click again to confirm")
+						return
+					end
+					armedAt = -math.huge
+				end
+				task.spawn(protected, cardTitle .. " " .. text, callback)
+			end, "ghost")
+		end
+
+		function box:label(text: string, _wrap: boolean?): any
+			local label = card:AddLabel(text)
+			local wrapper = {}
+			---@note: a game call can take a thread's permissions; label writes are done from the hub's Heartbeat.
+			function wrapper:SetText(value: string)
+				pendingLabels[label] = tostring(value)
+			end
+			return wrapper
+		end
+
+		return box
+	end
+
+	local ui = {}
+
+	function ui:groupbox(tabName: string, side: string, title: string, _icon: string?): any
+		local card = page(tabName):AddCard(title, if side == "right" then 2 else 1)
+		return newBox(tabName, card, title)
+	end
+
+	function ui:folder(): string
+		return FOLDER
+	end
+
+	function ui:notify(title: string, text: string, seconds: number?)
+		pcall(starterGui.SetCore, starterGui, "SendNotification", {
+			Title = title,
+			Text = text,
+			Duration = seconds or NOTIFY_SECONDS,
+		})
+	end
+
+	function ui:onReady(fn: () -> ())
+		if finished then
+			task.spawn(protected, "onReady", fn)
+		else
+			table.insert(readyCallbacks, fn)
+		end
+	end
+
+	---A small session card: anti-AFK, since Roblox kicks after 20 idle minutes and scripted play is not input.
+	function ui:sessionPanel(tabName: string, side: string)
+		local box = ui:groupbox(tabName, side, "Session")
+		local antiAfk = box:toggle("antiAfk", {
+			Text = "Anti-AFK",
+			Default = true,
+			Tooltip = "Clicks for you when Roblox marks you idle, so long farms are not kicked",
+		})
+		local virtualUser = sottoro.services.get("VirtualUser")
+		table.insert(
+			connections,
+			playersService.LocalPlayer.Idled:Connect(function()
+				if antiAfk.Value then
+					pcall(function()
+						virtualUser:CaptureController()
+						virtualUser:ClickButton2(Vector2.new())
+					end)
+				end
+			end)
+		)
+	end
+
+	local lastSaved = ""
+
+	local function saveState()
+		local toggles, settings = {}, {}
+		for key, value in Library.toggles do
+			if not ignored[key] then
+				toggles[key] = value
+			end
+		end
+		for key, value in Library.settings do
+			if not ignored[key] and key ~= "width" and key ~= "height" then
+				settings[key] = value
+			end
+		end
+		local ok, text = pcall(httpService.JSONEncode, httpService, { toggles = toggles, settings = settings })
+		if ok and text ~= lastSaved then
+			lastSaved = text
+			pcall(function()
+				ensureFolder(STATE_FILE)
+				writefile(STATE_FILE, text)
+			end)
+		end
+	end
+
+	function ui:finish()
+		window:Ready()
+		finished = true
+
+		local lastPoll, lastSave = -math.huge, os.clock()
+		table.insert(
+			connections,
+			runService.Heartbeat:Connect(function()
+				for label, value in pendingLabels do
+					pendingLabels[label] = nil
+					protected("label", Library.setText, label, value)
+				end
+
+				local now = os.clock()
+				if now - lastPoll < POLL then
+					return
+				end
+				lastPoll = now
+
+				for _, entry in inputs do
+					local value = Library.settings[entry.key]
+					if type(value) == "string" and entry.box.Text ~= value and not entry.box:IsFocused() then
+						entry.box.Text = value
+					end
+				end
+				for _, entry in watchedToggles do
+					local value = Library.toggles[entry.key] == true
+					if value ~= entry.last then
+						entry.last = value
+						for _, listener in entry.listeners do
+							task.spawn(protected, "toggle " .. entry.key, listener, value)
+						end
+					end
+				end
+				for _, entry in watchedOptions do
+					local value = Library.settings[entry.key]
+					if value ~= entry.last then
+						entry.last = value
+						for _, listener in entry.listeners do
+							task.spawn(protected, "option " .. entry.key, listener, value)
+						end
+					end
+				end
+				if now - lastSave >= SAVE_EVERY then
+					lastSave = now
+					saveState()
+				end
+			end)
+		)
+
+		for _, fn in readyCallbacks do
+			task.spawn(protected, "onReady", fn)
+		end
+		table.clear(readyCallbacks)
+	end
+
+	hub.ui = ui
+	hub.jobs = jobs
+	hub.notify = function(title: string, text: string, seconds: number?)
+		ui:notify(title, text, seconds)
+	end
+	hub.maid = {
+		add = function(_self: any, fn: () -> ())
+			table.insert(cleanups, fn)
+		end,
+	}
+	hub.capabilities = capabilities
+	hub.window = window
+
+	local unloaded = false
+
+	---Stop everything the hub owns. Safe to call twice.
+	function hub.unload()
+		if unloaded then
+			return
+		end
+		unloaded = true
+		saveState()
+		for _, connection in connections do
+			connection:Disconnect()
+		end
+		for index = #cleanups, 1, -1 do
+			protected("cleanup", cleanups[index])
+		end
+		jobs:destroy()
+		if shared.AnimeCrossoverHub == hub then
+			shared.AnimeCrossoverHub = nil
+		end
+		pcall(window.Destroy, window)
+	end
+
+	Library.onUnload = hub.unload
+	shared.AnimeCrossoverHub = hub
+	return hub
+end
+
+-- Return sottoro module.
+return sottoro
+end
+
+__bundleModules["games/animecrossover/macro/panel"] = function()
+--!strict
+-- the Macro tab: record, play, manage and share macros, and bind them to stages (the Anime Adventures panel,
+-- cut down to what this game has). the decisions live in player.luau / recorder.luau / library.luau; this file
+-- wires them to the toggles and the live game
+--
+-- playback picks its macro when a run starts: the one bound to this stage, then the default, then whatever is
+-- selected. so story progression that moves stage to stage plays the right macro on each without the menu
+
+local sottoro = __bundleRequire("sottoro")
+local format = __bundleRequire("games/animecrossover/macro/format")
+local library = __bundleRequire("games/animecrossover/macro/library")
+local live = __bundleRequire("games/animecrossover/macro/live")
+local match = __bundleRequire("games/animecrossover/match")
+local player = __bundleRequire("games/animecrossover/macro/player")
+local recorder = __bundleRequire("games/animecrossover/macro/recorder")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+local capability = sottoro.capability
+local services = sottoro.services
+
+local panel = {}
+
+type Deps = {
+	ui: any,
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	match: match.Match?,
+	folder: string,
+}
+
+type Panel = {
+	playing: () -> boolean,
+	destroy: () -> (),
+}
+
+local PLAY_JOB = "animecrossover/macro/play"
+
+local TRIGGERS: { [string]: player.Trigger } = {
+	["Wave"] = "wave",
+	["Wave + seconds into it"] = "wavetime",
+	["Money only"] = "money",
+	["Time since start"] = "time",
+}
+local TRIGGER_NAMES = { "Wave", "Wave + seconds into it", "Money only", "Time since start" }
+
+local function json(): format.Json
+	local http = services.get("HttpService")
+	return {
+		encode = function(value: any): string
+			return http:JSONEncode(value)
+		end,
+		decode = function(text: string): any
+			return http:JSONDecode(text)
+		end,
+	}
+end
+
+function panel.build(deps: Deps): Panel
+	local ui = deps.ui
+	local store = sottoro.files.detect()
+	local lib: library.Library? = if store then library.new(deps.folder, store :: any, json()) else nil
+	local currentMatch = deps.match
+
+	local manage = ui:groupbox("Macro", "left", "Macros", "folder")
+	local record = ui:groupbox("Macro", "left", "Record", "circle-dot")
+	local play = ui:groupbox("Macro", "right", "Playback", "play")
+	local stages = ui:groupbox("Macro", "right", "Stage macros", "map")
+	local share = ui:groupbox("Macro", "left", "Share", "share-2")
+
+	local function names(): { string }
+		return if lib then lib:names() else {}
+	end
+
+	-- manage --------------------------------------------------------------------------------------------------
+
+	if not lib then
+		manage:label("This executor cannot save files, so macros cannot be kept.", true)
+	end
+	manage:dropdown("selected", {
+		Text = "Macro",
+		Values = names(),
+		AllowNull = true,
+		Tooltip = "Played when no stage or default binding applies",
+	})
+	local summaryLabel = manage:label("No macro selected", true)
+
+	local function selected(): string?
+		local value = manage.options.selected.Value
+		return if type(value) == "string" and value ~= "" then value else nil
+	end
+
+	local function unitName(id: string): string
+		local info = world.unitInfo()
+		local unit = info and info[id]
+		return if type(unit) == "table" and type(unit.Name) == "string" then unit.Name else id
+	end
+
+	local function describe(name: string?)
+		if not name or not lib then
+			summaryLabel:SetText("No macro selected")
+			return
+		end
+		local macro, problem = lib:load(name)
+		if not macro then
+			summaryLabel:SetText(tostring(problem))
+			return
+		end
+		local summary = format.summary(macro)
+		local units = {}
+		for id, count in summary.places do
+			local label = unitName(id)
+			table.insert(units, if count > 1 then label .. " x" .. count else label)
+		end
+		table.sort(units)
+		summaryLabel:SetText(
+			string.format(
+				"%d steps, %d upgrades, to wave %d%s\nUnits: %s",
+				summary.steps,
+				summary.upgrades,
+				summary.lastWave,
+				if macro.map then "\nRecorded on " .. macro.map else "",
+				if #units > 0 then table.concat(units, ", ") else "none"
+			)
+		)
+	end
+
+	local refreshLists: () -> ()
+
+	manage.options.selected:OnChanged(function()
+		describe(selected())
+	end)
+	manage:input("newName", {
+		Text = "Name",
+		Default = "",
+		Placeholder = "for a new recording or a rename",
+		Finished = false,
+	})
+	manage:button("Rename selected", function()
+		local from, to = selected(), manage.options.newName.Value
+		if not lib or not from or to == "" then
+			deps.notify("Macro", "Pick a macro and type the new name first")
+			return
+		end
+		local ok, problem = lib:rename(from, to)
+		deps.notify("Macro", if ok then "Renamed to " .. library.cleanName(to) else tostring(problem))
+		refreshLists()
+	end)
+	manage:button("Delete selected", function()
+		local name = selected()
+		if not lib or not name then
+			return
+		end
+		lib:delete(name)
+		deps.notify("Macro", "Deleted " .. name)
+		refreshLists()
+	end, "Removes the file and every stage binding to it (double click)", true)
+	manage:button("Refresh list", function()
+		refreshLists()
+	end)
+
+	-- record --------------------------------------------------------------------------------------------------
+
+	record:toggle("targets", { Text = "Record targeting", Default = true })
+	record:toggle("append", {
+		Text = "Add to the selected macro",
+		Default = false,
+		Tooltip = "Keeps recording on top of the selected macro instead of starting a new one",
+	})
+	record:label(
+		"Turn Record on before wave 1 and play the stage yourself: every placement, upgrade, sell and "
+			.. "targeting change is kept and saved as you go.",
+		true
+	)
+	local recordLabel = record:label("Not recording", true)
+	local recording: live.Watch? = nil
+	local recordingRec: recorder.Recorder? = nil
+	local recordingMacro: format.Macro? = nil
+	local lastSavedCount = -1
+	local saver: thread? = nil
+
+	local function saveRecording(quiet: boolean)
+		if not lib or not recordingMacro then
+			return
+		end
+		local ok, problem = lib:save(recordingMacro)
+		if not ok and not quiet then
+			deps.notify("Macro", "Could not save: " .. tostring(problem))
+		end
+	end
+
+	local function stopRecording()
+		local active = recording
+		if not active then
+			return
+		end
+		recording = nil
+		active.stop()
+		if saver and coroutine.status(saver) ~= "dead" then
+			pcall(task.cancel, saver)
+		end
+		saver = nil
+		saveRecording(false)
+		if recordingMacro then
+			local untracked = if recordingRec then recordingRec.untracked else 0
+			recordLabel:SetText(
+				"Saved "
+					.. recordingMacro.name
+					.. ", "
+					.. #recordingMacro.steps
+					.. " steps"
+					.. (
+						if untracked > 0
+							then "\n" .. untracked .. " actions were on units placed before recording"
+							else ""
+					)
+			)
+		end
+		refreshLists()
+	end
+
+	local function startRecording(): boolean
+		if not currentMatch then
+			deps.notify("Macro", "Recording works inside a match")
+			return false
+		end
+		if not lib then
+			deps.notify("Macro", "This executor cannot save files")
+			return false
+		end
+		local stageId = world.stageId()
+		local macro: format.Macro
+		if record.toggles.append.Value and selected() then
+			local loaded, problem = lib:load(selected() :: string)
+			if not loaded then
+				deps.notify("Macro", tostring(problem))
+				return false
+			end
+			macro = loaded
+		else
+			local name = manage.options.newName.Value
+			if name == "" then
+				name = (stageId or "macro") .. " " .. os.date("%m-%d %H%M")
+			end
+			name = library.cleanName(name)
+			if lib:exists(name) then
+				deps.notify("Macro", name .. " exists. Pick another name, or turn on Add to the selected macro")
+				return false
+			end
+			macro = format.new(name, stageId)
+			macro.createdAt = os.time()
+		end
+		local matchNow = currentMatch :: match.Match
+		local rec = recorder.new(macro, {
+			wave = world.wave,
+			elapsed = function()
+				return matchNow:elapsed()
+			end,
+			waveElapsed = function()
+				return matchNow:waveElapsed()
+			end,
+		}, {
+			targets = record.toggles.targets.Value,
+		})
+		recording = live.record(rec)
+		recordingRec = rec
+		recordingMacro = macro
+		lastSavedCount = #macro.steps
+		recordLabel:SetText("Recording " .. macro.name .. ": " .. #macro.steps .. " steps")
+		-- saved whenever it grows: a crash or a teleport mid-run keeps everything up to it
+		saver = task.spawn(function()
+			while recording do
+				if #macro.steps ~= lastSavedCount then
+					lastSavedCount = #macro.steps
+					saveRecording(true)
+					recordLabel:SetText("Recording " .. macro.name .. ": " .. #macro.steps .. " steps")
+				end
+				task.wait(0.5)
+			end
+		end)
+		return true
+	end
+
+	record:toggle("recording", {
+		Text = "Record",
+		Default = false,
+		ignore = true,
+		Tooltip = "Play normally; every placement, upgrade, sell and targeting change the game makes is kept",
+		Callback = function(on: boolean)
+			if on then
+				if not recording and not startRecording() then
+					task.defer(function()
+						record.toggles.recording:SetValue(false)
+					end)
+				end
+			else
+				stopRecording()
+			end
+		end,
+	})
+
+	-- playback ------------------------------------------------------------------------------------------------
+
+	play:dropdown("trigger", {
+		Text = "Play steps by",
+		Values = TRIGGER_NAMES,
+		Default = "Wave",
+		Tooltip = "When each step may run. Money always gates places and upgrades",
+	})
+	play:slider("stepDelay", {
+		Text = "Delay between steps",
+		Default = 0.3,
+		Min = 0,
+		Max = 3,
+		Rounding = 1,
+		Suffix = "s",
+	})
+	play:slider("timeout", {
+		Text = "Skip a stuck step after",
+		Default = 90,
+		Min = 10,
+		Max = 600,
+		Rounding = 0,
+		Suffix = "s",
+		Tooltip = "A step waiting on anything but money is skipped after this long",
+	})
+	play:toggle("replaceDead", {
+		Text = "Place a unit again when it is gone",
+		Default = true,
+	})
+	play:toggle("skipMissing", {
+		Text = "Skip units that are not equipped",
+		Default = true,
+		Tooltip = "Off: playback stops when a macro unit is not in your team",
+	})
+	play:toggle("playSells", { Text = "Play sells", Default = true })
+	play:toggle("playTargets", { Text = "Play targeting", Default = true })
+	local playLabel = play:label("Idle", true)
+	local statsLabel = play:label("", true)
+
+	local playingName: string? = nil
+
+	local function pickMacro(): (string?, string?)
+		if not lib then
+			return nil, nil
+		end
+		local name, why = lib:pick(world.stageId(), "story")
+		if name then
+			return name, why
+		end
+		local chosen = selected()
+		if chosen and lib:exists(chosen) then
+			return chosen, "selected"
+		end
+		return nil, nil
+	end
+
+	local function off(): boolean
+		return not play.toggles.play.Value
+	end
+
+	local function playOneRun()
+		if not currentMatch or not lib then
+			return
+		end
+		local matchNow = currentMatch :: match.Match
+		local runId = matchNow:runId()
+		local name, why = pickMacro()
+		if not name then
+			playLabel:SetText("No macro for this stage. Select one or bind one under Stage macros")
+			-- the saved selection can load after this toggle, and a macro can be picked mid run: keep looking
+			-- until the run ends
+			await.when(function()
+				name, why = pickMacro()
+				return name ~= nil or matchNow:result() ~= nil or matchNow:runId() ~= runId
+			end, math.huge, { abort = off, interval = 1 })
+			if not name then
+				return
+			end
+		end
+		local macro, problem = (lib :: library.Library):load(name)
+		if not macro then
+			playLabel:SetText(tostring(problem))
+			return
+		end
+		playingName = name
+		local runner = player.new(macro, live.world(matchNow), {
+			trigger = TRIGGERS[play.options.trigger.Value] or "wave",
+			skipMissing = play.toggles.skipMissing.Value,
+			replaceDead = play.toggles.replaceDead.Value,
+			playSkips = false,
+			playSells = play.toggles.playSells.Value,
+			playTargets = play.toggles.playTargets.Value,
+			stepTimeout = play.options.timeout.Value,
+		})
+		local header = name .. " (" .. tostring(why) .. ")"
+		local function runOver(): boolean
+			return matchNow:result() ~= nil or matchNow:runId() ~= runId
+		end
+		while not off() and not runner:finished() and not runOver() do
+			local event = runner:step()
+			local stats = runner.stats
+			statsLabel:SetText(
+				string.format(
+					"Placed %d, upgraded %d, skipped %d%s",
+					stats.placed,
+					stats.upgraded,
+					stats.skipped,
+					if stats.failedPlaces > 0 then ", " .. stats.failedPlaces .. " places refused" else ""
+				)
+			)
+			if event.status == "did" then
+				playLabel:SetText(header .. "\n" .. runner.index - 1 .. " / " .. #macro.steps .. " done")
+				task.wait(play.options.stepDelay.Value)
+			elseif event.status == "skipped" then
+				playLabel:SetText(
+					header .. "\nskipped " .. runner:describe(event.index) .. ": " .. tostring(event.reason)
+				)
+				task.wait(0.1)
+			elseif event.status == "waiting" then
+				playLabel:SetText(header .. "\n" .. runner:describe() .. "\nwaiting: " .. tostring(event.reason))
+				task.wait(0.25)
+			else
+				break
+			end
+		end
+		playingName = nil
+		if runner:finished() then
+			playLabel:SetText(header .. "\nfinished, " .. runner.stats.done .. " steps played")
+		elseif runOver() then
+			playLabel:SetText(header .. "\nthe run ended at step " .. runner.index)
+		else
+			playLabel:SetText("Stopped at step " .. runner.index)
+		end
+	end
+
+	-- one player per run: a replay or next stage resets the match in place, and each run gets a fresh player
+	-- (and a fresh macro pick), never the last run's half played state
+	local function runPlayback()
+		if not currentMatch or not lib then
+			playLabel:SetText("Playback works inside a match")
+			return
+		end
+		local matchNow = currentMatch :: match.Match
+		while not off() do
+			local runId = matchNow:runId()
+			if matchNow:result() == nil then
+				playOneRun()
+			end
+			if off() then
+				return
+			end
+			playLabel:SetText("Waiting for the next run")
+			await.when(function()
+				return matchNow:runId() ~= runId
+			end, math.huge, { abort = off })
+		end
+	end
+
+	play:toggle("play", {
+		Text = "Play macro",
+		Default = false,
+		Tooltip = "Plays the stage's macro, else the default, else the one selected",
+		Callback = function(on: boolean)
+			if on then
+				deps.jobs:run(PLAY_JOB, runPlayback)
+			else
+				deps.jobs:cancel(PLAY_JOB)
+				playingName = nil
+				playLabel:SetText("Idle")
+			end
+		end,
+	})
+
+	-- stage bindings ------------------------------------------------------------------------------------------
+
+	-- pick a stage, then the macro it plays. both dropdowns show the bindings file (bindings.json), so they are
+	-- left out of the config: a config load must never rebind anything
+	local NONE = "None"
+	local stageLabels: { string } = {}
+	local stageIdOf: { [string]: string } = {}
+	local labelOf: { [string]: string } = {}
+	for _, stage in world.storyStages() do
+		local label = string.format(
+			"%s %s: %s (%s)",
+			stage.worldName,
+			if stage.infinite then "Infinite" else tostring(stage.number),
+			stage.name,
+			stage.id
+		)
+		table.insert(stageLabels, label)
+		stageIdOf[label] = stage.id
+		labelOf[stage.id] = label
+	end
+	local here = world.stageId()
+	local bindingsLabel: any
+	local syncing = false
+
+	stages:dropdown("stage", {
+		Text = "Stage",
+		Values = stageLabels,
+		Default = (here and labelOf[here]) or stageLabels[1],
+		ignore = true,
+		Tooltip = "The stage to choose a macro for. Starts on the stage you are in",
+	})
+	stages:dropdown("macro", {
+		Text = "Plays",
+		Values = { NONE, table.unpack(names()) },
+		Default = NONE,
+		ignore = true,
+		Tooltip = "The macro this stage plays. None falls back to the default macro",
+	})
+
+	local function pickedStage(): string?
+		return stageIdOf[stages.options.stage.Value or ""]
+	end
+
+	-- shows the picked stage's macro without binding anything
+	local function showStageMacro()
+		if not lib then
+			return
+		end
+		local stageId = pickedStage()
+		local bound = stageId and lib:bindings().levels[stageId]
+		syncing = true
+		stages.options.macro:SetValue(if bound and lib:exists(bound) then bound else NONE)
+		syncing = false
+	end
+
+	local function showBindings()
+		if not lib then
+			return
+		end
+		local bindings = lib:bindings()
+		local lines = {}
+		for stage, name in bindings.levels do
+			table.insert(lines, stage .. " -> " .. name)
+		end
+		table.sort(lines)
+		if bindings.default then
+			table.insert(lines, "[default] -> " .. bindings.default)
+		end
+		bindingsLabel:SetText(if #lines > 0 then table.concat(lines, "\n") else "Nothing bound yet")
+	end
+
+	stages.options.stage:OnChanged(showStageMacro)
+	stages.options.macro:OnChanged(function()
+		if syncing or not lib then
+			return
+		end
+		local stageId = pickedStage()
+		if not stageId then
+			return
+		end
+		local value = stages.options.macro.Value
+		local name = if type(value) == "string" and value ~= NONE and value ~= "" then value else nil
+		if lib:bindings().levels[stageId] == name then
+			return
+		end
+		lib:bind("level", stageId, name)
+		deps.notify("Macro", if name then stageId .. " plays " .. name else stageId .. " uses the default")
+		showBindings()
+	end)
+	stages:button("Make selected the default", function()
+		local name = selected()
+		if lib and name then
+			lib:bind("default", nil, name)
+			showBindings()
+		end
+	end)
+	bindingsLabel = stages:label("", true)
+
+	-- share ---------------------------------------------------------------------------------------------------
+
+	share:button("Copy selected to clipboard", function()
+		local name = selected()
+		if not lib or not name then
+			return
+		end
+		local text, problem = lib:export(name)
+		if not text then
+			deps.notify("Macro", tostring(problem))
+			return
+		end
+		if capability.get().clipboard(text) then
+			deps.notify("Macro", "Copied " .. name .. " (" .. #text .. " characters)")
+		else
+			deps.notify("Macro", "No clipboard here; the file is " .. deps.folder .. "/macros/" .. name .. ".json")
+		end
+	end)
+	share:input("importText", {
+		Text = "Paste a macro",
+		Default = "",
+		Placeholder = "the json, or a message with it inside",
+		Finished = false,
+		ignore = true,
+	})
+	share:button("Import pasted macro", function()
+		if not lib then
+			return
+		end
+		local macro, problem = lib:import(share.options.importText.Value, manage.options.newName.Value)
+		if not macro then
+			deps.notify("Macro", "Import failed: " .. tostring(problem))
+			return
+		end
+		share.options.importText:SetValue("")
+		deps.notify("Macro", "Imported " .. macro.name .. " (" .. #macro.steps .. " steps)")
+		refreshLists()
+		manage.options.selected:SetValue(macro.name)
+	end, "Never overwrites: a name that exists gets (2)")
+	share:label("Files dropped into " .. deps.folder .. "/macros show up after Refresh list", true)
+
+	refreshLists = function()
+		local list = names()
+		local current = selected()
+		manage.options.selected:SetValues(list)
+		if current and table.find(list, current) then
+			manage.options.selected:SetValue(current)
+		end
+		describe(selected())
+		syncing = true
+		stages.options.macro:SetValues({ NONE, table.unpack(list) })
+		syncing = false
+		showStageMacro()
+		showBindings()
+	end
+
+	showBindings()
+	showStageMacro()
+
+	return {
+		playing = function()
+			return playingName ~= nil
+		end,
+		destroy = function()
+			stopRecording()
+			deps.jobs:cancel(PLAY_JOB)
+		end,
+	}
+end
+
+return panel
+end
+
+__bundleModules["games/animecrossover/macro/recorder"] = function()
+--!strict
+-- turns the actions a player takes into macro steps (adapted from the Anime Adventures recorder). the live side
+-- reports each action it saw land in the game; this file only bookkeeps tags, waves and times, so it runs offline
+--
+-- a model placed before recording started has no tag. actions on it are counted and dropped rather than
+-- guessed at, and the panel says how many were dropped
+
+local format = __bundleRequire("games/animecrossover/macro/format")
+
+local recorder = {}
+
+type Clock = {
+	wave: () -> number,
+	-- seconds since the run started
+	elapsed: () -> number,
+	-- seconds since the current wave started
+	waveElapsed: () -> number,
+}
+
+type Options = {
+	skips: boolean?,
+	targets: boolean?,
+}
+
+type Recorder = {
+	macro: format.Macro,
+	untracked: number,
+	place: (self: Recorder, unitId: string, model: any, pos: { number }, cost: number?) -> number,
+	upgrade: (self: Recorder, model: any, path: number, cost: number?) -> (),
+	sell: (self: Recorder, model: any) -> (),
+	target: (self: Recorder, model: any, mode: string) -> (),
+	skip: (self: Recorder) -> (),
+	tagOf: (self: Recorder, model: any) -> number?,
+}
+
+type Fields = {
+	macro: format.Macro,
+	untracked: number,
+	_clock: Clock,
+	_options: Options,
+	-- weak, so a sold model's entry does not keep it alive
+	_tags: { [any]: number },
+}
+
+local Recorder = {}
+Recorder.__index = Recorder
+
+type Impl = typeof(setmetatable({} :: Fields, Recorder))
+
+-- macro is the one being appended to: a fresh one, or a loaded one to record on top of
+function recorder.new(macro: format.Macro, clock: Clock, options: Options?): Recorder
+	local self: Fields = {
+		macro = macro,
+		untracked = 0,
+		_clock = clock,
+		_options = options or {},
+		_tags = setmetatable({}, { __mode = "k" }) :: any,
+	}
+	return (setmetatable(self, Recorder) :: any) :: Recorder
+end
+
+local function push(self: Impl, step: { [string]: any })
+	step.wave = self._clock.wave()
+	step.at = self._clock.elapsed()
+	step.waveAt = self._clock.waveElapsed()
+	table.insert(self.macro.steps, step :: any)
+end
+
+function Recorder.tagOf(self: Impl, model: any): number?
+	return self._tags[model]
+end
+
+function Recorder.place(self: Impl, unitId: string, model: any, pos: { number }, cost: number?): number
+	local tag = format.nextTag(self.macro)
+	self._tags[model] = tag
+	push(self, {
+		kind = "place",
+		unit = format.unitIndex(self.macro, unitId),
+		tag = tag,
+		pos = { pos[1], pos[2], pos[3] },
+		cost = cost,
+	})
+	return tag
+end
+
+local function tagged(self: Impl, model: any): number?
+	local tag = self._tags[model]
+	if not tag then
+		self.untracked += 1
+	end
+	return tag
+end
+
+function Recorder.upgrade(self: Impl, model: any, path: number, cost: number?)
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "upgrade", tag = tag, value = path, cost = cost })
+	end
+end
+
+function Recorder.sell(self: Impl, model: any)
+	local tag = tagged(self, model)
+	if tag then
+		self._tags[model] = nil
+		push(self, { kind = "sell", tag = tag })
+	end
+end
+
+function Recorder.target(self: Impl, model: any, mode: string)
+	if self._options.targets == false then
+		return
+	end
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "target", tag = tag, value = mode })
+	end
+end
+
+function Recorder.skip(self: Impl)
+	if self._options.skips == false then
+		return
+	end
+	push(self, { kind = "skip" })
+end
+
+return recorder
+end
+
+__bundleModules["games/animecrossover/macro/format"] = function()
+--!strict
+-- the macro file format, adapted from the Anime Adventures one. a macro is a list of steps over a palette of unit
+-- catalogue ids (u006001), never slots, so one recorded on one account plays on any account with the same units
+-- equipped in any slots.
+-- placed units are addressed by a tag the place step gives them; later steps name the tag, and
+-- playback binds each tag to whatever model its place step produced
+--
+-- decode never throws: a pasted macro from a stranger is untrusted text, and every problem comes
+-- back as one readable line naming the step it is in
+
+local format = {}
+
+format.NAME = "sottoro-acd-macro"
+format.VERSION = 1
+
+type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait"
+
+type Step = {
+	kind: Kind,
+	-- place: index into units
+	unit: number?,
+	-- place creates it, upgrade/sell/target act on it
+	tag: number?,
+	-- place: the root position the game was sent (hit point plus the unit's HMRPHeight)
+	pos: { number }?,
+	-- wave the action happened on, 0 before the first wave
+	wave: number,
+	-- seconds since the run started
+	at: number,
+	-- seconds into its wave
+	waveAt: number?,
+	-- what it cost when recorded, for display only: playback asks the game for the live cost
+	cost: number?,
+	-- upgrade: the path, 1 (top) or 2 (bottom). target: the targeting mode (First, Last, Strongest ...)
+	value: any,
+	-- wait: hold until this wave (and at, when set)
+	untilWave: number?,
+}
+
+type Macro = {
+	format: string,
+	version: number,
+	name: string,
+	-- stage id it was recorded on (w01s01), when known
+	map: string?,
+	notes: string?,
+	createdAt: number?,
+	units: { string },
+	steps: { Step },
+}
+
+type Json = {
+	encode: (value: any) -> string,
+	decode: (text: string) -> any,
+}
+
+local KINDS: { [string]: boolean } = {
+	place = true,
+	upgrade = true,
+	sell = true,
+	target = true,
+	skip = true,
+	wait = true,
+}
+
+-- kinds that act on a placed unit
+local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true }
+
+local MAX_STEPS = 5000
+
+function format.new(name: string, map: string?): Macro
+	return {
+		format = format.NAME,
+		version = format.VERSION,
+		name = name,
+		map = map,
+		units = {},
+		steps = {},
+	}
+end
+
+local function round(n: number, places: number): number
+	local scale = 10 ^ places
+	return math.floor(n * scale + 0.5) / scale
+end
+
+function format.unitIndex(macro: Macro, unitId: string): number
+	for index, id in macro.units do
+		if id == unitId then
+			return index
+		end
+	end
+	table.insert(macro.units, unitId)
+	return #macro.units
+end
+
+-- the next tag a place step should take
+function format.nextTag(macro: Macro): number
+	local highest = 0
+	for _, step in macro.steps do
+		if step.kind == "place" and step.tag and step.tag > highest then
+			highest = step.tag
+		end
+	end
+	return highest + 1
+end
+
+local function isNumber(value: any): boolean
+	return type(value) == "number" and value == value and value ~= math.huge and value ~= -math.huge
+end
+
+local function checkStep(step: any, index: number, unitCount: number, placed: { [number]: boolean }): string?
+	local where = "step " .. index
+	if type(step) ~= "table" then
+		return where .. ": not an object"
+	end
+	if not KINDS[step.kind] then
+		return where .. ": unknown kind " .. tostring(step.kind)
+	end
+	if not isNumber(step.wave) or not isNumber(step.at) then
+		return where .. ": wave and at must be numbers"
+	end
+	if step.kind == "place" then
+		if not isNumber(step.unit) or step.unit < 1 or step.unit > unitCount or step.unit % 1 ~= 0 then
+			return where .. ": place names unit " .. tostring(step.unit) .. ", the macro has " .. unitCount
+		end
+		if not isNumber(step.tag) then
+			return where .. ": place has no tag"
+		end
+		if placed[step.tag] then
+			return where .. ": tag " .. step.tag .. " is placed twice"
+		end
+		local pos = step.pos
+		if type(pos) ~= "table" or not isNumber(pos[1]) or not isNumber(pos[2]) or not isNumber(pos[3]) then
+			return where .. ": place has no position"
+		end
+		placed[step.tag] = true
+	elseif TAGGED[step.kind] then
+		if step.kind == "upgrade" and step.value ~= 1 and step.value ~= 2 then
+			return where .. ": upgrade has no path (1 or 2)"
+		end
+		if not isNumber(step.tag) or not placed[step.tag] then
+			return where
+				.. ": "
+				.. step.kind
+				.. " refers to tag "
+				.. tostring(step.tag)
+				.. ", which no earlier step places"
+		end
+	elseif step.kind == "wait" then
+		if not isNumber(step.untilWave) then
+			return where .. ": wait has no wave"
+		end
+	end
+	return nil
+end
+
+function format.validate(macro: any): string?
+	if type(macro) ~= "table" then
+		return "not a macro"
+	end
+	if macro.format ~= format.NAME then
+		return "not a sottoro Anime Crossover Defense macro"
+	end
+	if not isNumber(macro.version) then
+		return "missing version"
+	end
+	if macro.version > format.VERSION then
+		return "made by a newer version (" .. macro.version .. "), update the script"
+	end
+	if type(macro.name) ~= "string" then
+		return "missing name"
+	end
+	if type(macro.units) ~= "table" or type(macro.steps) ~= "table" then
+		return "missing units or steps"
+	end
+	for index, id in macro.units do
+		if type(id) ~= "string" or id == "" then
+			return "unit " .. tostring(index) .. " is not a unit id"
+		end
+	end
+	if #macro.steps > MAX_STEPS then
+		return "too many steps (" .. #macro.steps .. ")"
+	end
+	local placed: { [number]: boolean } = {}
+	for index, step in macro.steps do
+		local problem = checkStep(step, index, #macro.units, placed)
+		if problem then
+			return problem
+		end
+	end
+	return nil
+end
+
+-- only the fields the format knows survive, so an imported file cannot smuggle anything along
+local STEP_FIELDS = { "kind", "unit", "tag", "pos", "wave", "at", "waveAt", "cost", "value", "untilWave" }
+
+local function cleanStep(step: any): Step
+	local out: any = {}
+	for _, field in STEP_FIELDS do
+		out[field] = step[field]
+	end
+	if out.pos then
+		out.pos = { round(out.pos[1], 3), round(out.pos[2], 3), round(out.pos[3], 3) }
+	end
+	out.at = round(out.at, 2)
+	if type(out.waveAt) == "number" then
+		out.waveAt = round(out.waveAt, 2)
+	else
+		out.waveAt = nil
+	end
+	local valueType = type(out.value)
+	if valueType ~= "nil" and valueType ~= "string" and valueType ~= "number" and valueType ~= "boolean" then
+		out.value = nil
+	end
+	return out
+end
+
+local function clean(macro: any): Macro
+	local steps = {}
+	for _, step in macro.steps do
+		table.insert(steps, cleanStep(step))
+	end
+	local units = {}
+	for _, id in macro.units do
+		table.insert(units, id)
+	end
+	return {
+		format = format.NAME,
+		version = format.VERSION,
+		name = macro.name,
+		map = if type(macro.map) == "string" then macro.map else nil,
+		notes = if type(macro.notes) == "string" then macro.notes else nil,
+		createdAt = if isNumber(macro.createdAt) then macro.createdAt else nil,
+		units = units,
+		steps = steps,
+	}
+end
+
+function format.encode(macro: Macro, json: Json): string
+	return json.encode(clean(macro))
+end
+
+-- pasted text often carries a code fence or a sentence around the json; the object is cut out of it
+local function extractObject(text: string): string?
+	local first = string.find(text, "{", 1, true)
+	if not first then
+		return nil
+	end
+	local last: number? = nil
+	local at = first
+	while true do
+		local found = string.find(text, "}", at, true)
+		if not found then
+			break
+		end
+		last = found
+		at = found + 1
+	end
+	if not last then
+		return nil
+	end
+	return string.sub(text, first, last)
+end
+
+function format.decode(text: string, json: Json): (Macro?, string?)
+	if type(text) ~= "string" or text == "" then
+		return nil, "nothing to import"
+	end
+	local body = extractObject(text)
+	if not body then
+		return nil, "no macro in the text"
+	end
+	local ok, value = pcall(json.decode, body)
+	if not ok then
+		return nil, "the text is not valid json"
+	end
+	local problem = format.validate(value)
+	if problem then
+		return nil, problem
+	end
+	return clean(value), nil
+end
+
+function format.copy(macro: Macro): Macro
+	return clean(macro)
+end
+
+-- swaps every place of one unit for another, the "replace macro unit" tool. the palette entry is
+-- rewritten, so the tags and every later step follow it
+function format.replaceUnit(macro: Macro, fromId: string, toId: string): boolean
+	local changed = false
+	for index, id in macro.units do
+		if id == fromId then
+			macro.units[index] = toId
+			changed = true
+		end
+	end
+	return changed
+end
+
+-- the place steps per unit id and the highest upgrade each tag reaches, for the macro's summary
+type Summary = { steps: number, places: { [string]: number }, upgrades: number, lastWave: number }
+
+function format.summary(macro: Macro): Summary
+	local places: { [string]: number } = {}
+	local upgrades = 0
+	local lastWave = 0
+	for _, step in macro.steps do
+		if step.kind == "place" and step.unit then
+			local id = macro.units[step.unit]
+			places[id] = (places[id] or 0) + 1
+		elseif step.kind == "upgrade" then
+			upgrades += 1
+		end
+		if step.wave > lastWave then
+			lastWave = step.wave
+		end
+	end
+	return { steps = #macro.steps, places = places, upgrades = upgrades, lastWave = lastWave }
+end
+
+return format
+end
+
+__bundleModules["games/animecrossover/macro/player"] = function()
+--!strict
+-- plays a macro one step at a time (adapted from the Anime Adventures player). the player decides, the world acts:
+-- everything that touches the game sits behind World, so the whole decision table runs offline in tests
+--
+-- each call to step() does at most one game action and says why it did not when it did not. the
+-- runner loop owns the pacing; the player never yields or waits on its own
+--
+-- what can go wrong, and what happens:
+--   not enough money        wait (the reason line shows have / need)
+--   wave or time not yet     wait
+--   unit not owned           the place and every step on its tag are skipped, or playback stops
+--   placement refused        nudged to nearby spots, then the tag is given up and its steps skipped
+--   bound unit died or sold  its later steps are skipped, or it is placed again when allowed
+--   upgrade at max           skipped
+--   a step stuck too long    skipped after the timeout, so one bad step never stalls a whole run
+
+local format = __bundleRequire("games/animecrossover/macro/format")
+
+local player = {}
+
+-- wave: its wave has come. wavetime: its wave, and as many seconds into it as when recorded.
+-- time: seconds since the run started. money: as soon as it can be paid for. money gates every one
+type Trigger = "wave" | "wavetime" | "money" | "time"
+
+type World = {
+	money: () -> number,
+	wave: () -> number,
+	-- seconds since the run started
+	elapsed: () -> number,
+	waveElapsed: () -> number,
+	-- the equipped slot holding this catalogue id, nil when not equipped
+	resolve: (unitId: string) -> any?,
+	placeCost: (slot: any) -> number?,
+	-- true while the slot is at its placement cap
+	placeBlocked: (slot: any) -> boolean,
+	-- yields until the game answers; the model it made, or nil and why
+	place: (slot: any, pos: { number }) -> (any, string?),
+	alive: (model: any) -> boolean,
+	-- nil when the path is at its last upgrade
+	upgradeCost: (model: any, path: number) -> number?,
+	upgrade: (model: any, path: number) -> (boolean, string?),
+	sell: (model: any) -> boolean,
+	target: (model: any, mode: any) -> boolean,
+	skip: () -> boolean,
+	-- true for a unit sold on purpose outside the macro (the Run tab's sell at a wave): never re-placed
+	retired: ((model: any) -> boolean)?,
+}
+
+type Options = {
+	trigger: Trigger?,
+	-- step to start from, for resuming part way
+	startAt: number?,
+	-- catalogue id swaps applied when resolving units
+	replace: { [string]: string }?,
+	-- skip a missing unit's steps instead of stopping
+	skipMissing: boolean?,
+	-- place a bound unit again when it is gone before its later steps
+	replaceDead: boolean?,
+	playSkips: boolean?,
+	playSells: boolean?,
+	playTargets: boolean?,
+	-- seconds a step may wait on something other than money before it is skipped
+	stepTimeout: number?,
+	-- offsets in studs tried around a refused placement
+	nudges: { { number } }?,
+}
+
+type Event = {
+	status: "did" | "waiting" | "skipped" | "done" | "stopped",
+	index: number,
+	reason: string?,
+}
+
+type Stats = { done: number, skipped: number, placed: number, upgraded: number, failedPlaces: number }
+
+type Player = {
+	macro: format.Macro,
+	index: number,
+	stats: Stats,
+	step: (self: Player) -> Event,
+	describe: (self: Player, index: number?) -> string,
+	finished: (self: Player) -> boolean,
+}
+
+-- a ring of small offsets, closest first. a refused place is almost always a neighbour's hitbox or
+-- the path's edge, which a stud or so fixes
+local DEFAULT_NUDGES: { { number } } = {
+	{ 0.75, 0 },
+	{ -0.75, 0 },
+	{ 0, 0.75 },
+	{ 0, -0.75 },
+	{ 1.5, 0 },
+	{ -1.5, 0 },
+	{ 0, 1.5 },
+	{ 0, -1.5 },
+	{ 1.5, 1.5 },
+	{ -1.5, -1.5 },
+	{ 1.5, -1.5 },
+	{ -1.5, 1.5 },
+}
+
+local DEFAULT_TIMEOUT = 90
+
+type Fields = {
+	macro: format.Macro,
+	index: number,
+	stats: Stats,
+	_world: World,
+	_options: Options,
+	_trigger: Trigger,
+	-- tag -> the model it is bound to
+	_bound: { [number]: any },
+	-- tags whose place step was given up; their steps are skipped
+	_dead: { [number]: boolean },
+	-- tag -> index of the place step that made it, for replaceDead
+	_placeOf: { [number]: number },
+	_waitingSince: number?,
+	_waitingIndex: number?,
+	_stopped: string?,
+}
+
+local Player = {}
+Player.__index = Player
+
+type Impl = typeof(setmetatable({} :: Fields, Player))
+
+function player.new(macro: format.Macro, world: World, options: Options?): Player
+	local opts: Options = options or {}
+	local self: Fields = {
+		macro = macro,
+		index = math.max(1, opts.startAt or 1),
+		stats = { done = 0, skipped = 0, placed = 0, upgraded = 0, failedPlaces = 0 },
+		_world = world,
+		_options = opts,
+		_trigger = opts.trigger or "wave",
+		_bound = {},
+		_dead = {},
+		_placeOf = {},
+		_stopped = nil,
+	}
+	for index, step in macro.steps do
+		if step.kind == "place" and step.tag then
+			self._placeOf[step.tag] = index
+		end
+	end
+	return (setmetatable(self, Player) :: any) :: Player
+end
+
+local function unitIdOf(self: Impl, step: format.Step): string
+	local id = self.macro.units[step.unit :: number]
+	local replace = self._options.replace
+	if replace and replace[id] then
+		return replace[id]
+	end
+	return id
+end
+
+function Player.describe(self: Impl, index: number?): string
+	local at = index or self.index
+	local step = self.macro.steps[at]
+	if not step then
+		return "finished"
+	end
+	local text = "#" .. at .. " " .. step.kind
+	if step.kind == "place" then
+		text ..= " " .. unitIdOf(self, step) .. " (tag " .. tostring(step.tag) .. ")"
+	elseif step.tag then
+		local placeIndex = self._placeOf[step.tag]
+		local placeStep = placeIndex and self.macro.steps[placeIndex]
+		text ..= " tag " .. step.tag .. (if placeStep then " " .. unitIdOf(self, placeStep) else "")
+	elseif step.kind == "wait" then
+		text ..= " until wave " .. tostring(step.untilWave)
+	end
+	return text .. " @ wave " .. step.wave
+end
+
+function Player.finished(self: Impl): boolean
+	return self._stopped ~= nil or self.index > #self.macro.steps
+end
+
+local function advance(self: Impl, status: "did" | "skipped", reason: string?): Event
+	local index = self.index
+	self.index += 1
+	self._waitingSince = nil
+	self._waitingIndex = nil
+	if status == "did" then
+		self.stats.done += 1
+	else
+		self.stats.skipped += 1
+	end
+	return { status = status, index = index, reason = reason }
+end
+
+-- a wait that is not about money counts toward the step timeout. money is exempt: a slow economy is
+-- the macro working as recorded, not a stuck step
+local function wait(self: Impl, reason: string, countsTowardTimeout: boolean): Event
+	if countsTowardTimeout then
+		if self._waitingIndex ~= self.index then
+			self._waitingIndex = self.index
+			self._waitingSince = self._world.elapsed()
+		end
+		local since = self._waitingSince :: number
+		if self._world.elapsed() - since > (self._options.stepTimeout or DEFAULT_TIMEOUT) then
+			return advance(self, "skipped", "timed out: " .. reason)
+		end
+	end
+	return { status = "waiting", index = self.index, reason = reason }
+end
+
+local function triggerReady(self: Impl, step: format.Step): string?
+	local world = self._world
+	if self._trigger == "wave" then
+		local wave = world.wave()
+		if wave < step.wave then
+			return "wave " .. wave .. " / " .. step.wave
+		end
+	elseif self._trigger == "wavetime" then
+		local wave = world.wave()
+		if wave < step.wave then
+			return "wave " .. wave .. " / " .. step.wave
+		end
+		local into = world.waveElapsed()
+		if wave == step.wave and step.waveAt and into < step.waveAt then
+			return string.format("wave %d at %.0fs / %.0fs", wave, into, step.waveAt)
+		end
+	elseif self._trigger == "time" then
+		local now = world.elapsed()
+		if now < step.at then
+			return string.format("time %.0fs / %.0fs", now, step.at)
+		end
+	end
+	return nil
+end
+
+local function moneyReady(self: Impl, cost: number?): string?
+	if not cost then
+		return nil
+	end
+	local have = self._world.money()
+	if have < cost then
+		return "money " .. math.floor(have) .. " / " .. math.ceil(cost)
+	end
+	return nil
+end
+
+local function offset(pos: { number }, nudge: { number }): { number }
+	return { pos[1] + nudge[1], pos[2], pos[3] + nudge[2] }
+end
+
+-- tries the recorded spot, then the nudges. the money check already passed, so a refusal here is
+-- about the spot (or a cap the game did not tell us about)
+local function tryPlace(self: Impl, uuid: any, step: format.Step): (any, string?)
+	local world = self._world
+	local pos = step.pos :: { number }
+	local model, why = world.place(uuid, pos)
+	if model then
+		return model, nil
+	end
+	for _, nudge in self._options.nudges or DEFAULT_NUDGES do
+		if world.money() < (world.placeCost(uuid) or 0) then
+			-- something else spent the money mid-retry; wait instead of burning the ring
+			return nil, "money"
+		end
+		model = world.place(uuid, offset(pos, nudge))
+		if model then
+			return model, nil
+		end
+	end
+	return nil, why or "refused"
+end
+
+local function doPlace(self: Impl, step: format.Step): Event
+	local world = self._world
+	local tag = step.tag :: number
+	local unitId = unitIdOf(self, step)
+	local uuid = world.resolve(unitId)
+	if not uuid then
+		if self._options.skipMissing == false then
+			self._stopped = unitId .. " is not equipped"
+			return { status = "stopped", index = self.index, reason = self._stopped }
+		end
+		self._dead[tag] = true
+		return advance(self, "skipped", unitId .. " is not equipped")
+	end
+	if world.placeBlocked(uuid) then
+		return wait(self, unitId .. " on cooldown or at its cap", true)
+	end
+	local short = moneyReady(self, world.placeCost(uuid))
+	if short then
+		return wait(self, short, false)
+	end
+	local model, why = tryPlace(self, uuid, step)
+	if model then
+		self._bound[tag] = model
+		self._dead[tag] = nil
+		self.stats.placed += 1
+		return advance(self, "did")
+	end
+	if why == "money" then
+		return wait(self, "money", false)
+	end
+	self.stats.failedPlaces += 1
+	self._dead[tag] = true
+	return advance(self, "skipped", "could not place " .. unitId .. ": " .. tostring(why))
+end
+
+-- the model a tagged step acts on. a unit that is gone is placed again when replaceDead is on, by
+-- running its place step out of order once; otherwise the step is skipped
+local function boundModel(self: Impl, step: format.Step): (any, Event?)
+	local tag = step.tag :: number
+	if self._dead[tag] then
+		return nil, advance(self, "skipped", "tag " .. tag .. " was never placed")
+	end
+	local model = self._bound[tag]
+	if model and self._world.alive(model) then
+		return model, nil
+	end
+	local retired = self._world.retired
+	if model and retired and retired(model) then
+		self._dead[tag] = true
+		return nil, advance(self, "skipped", "tag " .. tag .. " was sold by the Run tab")
+	end
+	if self._options.replaceDead and self._placeOf[tag] then
+		local placeStep = self.macro.steps[self._placeOf[tag]]
+		local uuid = self._world.resolve(unitIdOf(self, placeStep))
+		if uuid and self._world.placeBlocked(uuid) then
+			return nil, wait(self, "re-placing tag " .. tag .. ": on cooldown", true)
+		end
+		if uuid then
+			local short = moneyReady(self, self._world.placeCost(uuid))
+			if short then
+				return nil, wait(self, "re-placing tag " .. tag .. ": " .. short, false)
+			end
+			local replaced = tryPlace(self, uuid, placeStep)
+			if replaced then
+				self._bound[tag] = replaced
+				self.stats.placed += 1
+				return replaced, nil
+			end
+		end
+	end
+	return nil, advance(self, "skipped", "tag " .. tag .. " is gone")
+end
+
+local PLAY_FLAG: { [string]: string } = {
+	skip = "playSkips",
+	sell = "playSells",
+	target = "playTargets",
+}
+
+function Player.step(self: Impl): Event
+	if self._stopped then
+		return { status = "stopped", index = self.index, reason = self._stopped }
+	end
+	local step = self.macro.steps[self.index]
+	if not step then
+		return { status = "done", index = self.index }
+	end
+
+	local flag = PLAY_FLAG[step.kind]
+	if flag and (self._options :: any)[flag] == false then
+		return advance(self, "skipped", step.kind .. " steps are off")
+	end
+
+	local notYet = triggerReady(self, step)
+	if notYet then
+		return wait(self, notYet, false)
+	end
+
+	local world = self._world
+	local kind = step.kind
+	if kind == "place" then
+		return doPlace(self, step)
+	elseif kind == "wait" then
+		local wave = world.wave()
+		if wave < (step.untilWave :: number) then
+			return wait(self, "wave " .. wave .. " / " .. tostring(step.untilWave), false)
+		end
+		return advance(self, "did")
+	elseif kind == "skip" then
+		world.skip()
+		-- a skip vote that lost or came late changes nothing the macro depends on
+		return advance(self, "did")
+	end
+
+	local model, settled = boundModel(self, step)
+	if settled then
+		return settled
+	end
+	if kind == "upgrade" then
+		local path = if step.value == 2 then 2 else 1
+		local cost = world.upgradeCost(model, path)
+		if cost == nil then
+			return advance(self, "skipped", "path " .. path .. " already at its last upgrade")
+		end
+		local short = moneyReady(self, cost)
+		if short then
+			return wait(self, short, false)
+		end
+		local upgraded, why = world.upgrade(model, path)
+		if upgraded then
+			self.stats.upgraded += 1
+			return advance(self, "did")
+		end
+		-- a locked path stays locked for the rest of the run
+		if why and string.find(string.lower(why), "locked", 1, true) then
+			return advance(self, "skipped", "path " .. path .. " is locked")
+		end
+		return wait(self, "upgrade refused: " .. tostring(why), true)
+	elseif kind == "sell" then
+		world.sell(model)
+		self._bound[step.tag :: number] = nil
+		self._dead[step.tag :: number] = true
+		return advance(self, "did")
+	elseif kind == "target" then
+		world.target(model, step.value)
+		return advance(self, "did")
+	end
+	return advance(self, "skipped", "unknown step")
+end
+
+return player
+end
+
+__bundleModules["games/animecrossover/match"] = function()
+--!strict
+-- what the current run is and how far along it is: the stage, the wave, seconds since wave 1 started and since
+-- the current wave started, and the end of each run. one per match place; nothing here acts
+--
+-- replay and next stage reset the match in place (MatchLifecycleEvent's MatchId attribute rises), so a run is
+-- one MatchId: its clock restarts and onRun listeners fire again. checked live 2026-11-28 on w01s01
+
+local world = __bundleRequire("games/animecrossover/world")
+
+local match = {}
+
+type Result = { won: boolean, hasNext: boolean }
+
+type Match = {
+	stageId: (self: Match) -> string?,
+	-- seconds since wave 1 started, 0 before it
+	elapsed: (self: Match) -> number,
+	waveElapsed: (self: Match) -> number,
+	wave: (self: Match) -> number,
+	started: (self: Match) -> boolean,
+	-- set once EndGame arrives for this run, nil while it is running
+	result: (self: Match) -> Result?,
+	runId: (self: Match) -> number,
+	-- fires with the wave number each time it changes
+	onWave: (self: Match, fn: (wave: number) -> ()) -> () -> (),
+	-- fires with the result when a run ends
+	onEnd: (self: Match, fn: (result: Result) -> ()) -> () -> (),
+	-- fires when a new run starts in place (replay / next stage)
+	onRun: (self: Match, fn: (runId: number) -> ()) -> () -> (),
+	destroy: (self: Match) -> (),
+}
+
+type Fields = {
+	_startedAt: number?,
+	_waveAt: number,
+	_lastWave: number,
+	_runId: number,
+	_result: Result?,
+	_wave: { (wave: number) -> () },
+	_end: { (result: Result) -> () },
+	_run: { (runId: number) -> () },
+	_connections: { RBXScriptConnection },
+	_poll: any,
+}
+
+local Match = {}
+Match.__index = Match
+
+type Impl = typeof(setmetatable({} :: Fields, Match))
+
+local POLL = 0.2
+
+local function fire(list: { any }, ...: any)
+	for _, fn in table.clone(list) do
+		task.spawn(pcall, fn, ...)
+	end
+end
+
+local function remove(list: { any }, fn: any): () -> ()
+	return function()
+		local index = table.find(list, fn)
+		if index then
+			table.remove(list, index)
+		end
+	end
+end
+
+function match.new(): Match
+	local wave = world.wave()
+	local self: Fields = {
+		-- loaded mid-run: the clock starts now, which is as close as the client can know
+		_startedAt = if wave > 0 then os.clock() else nil,
+		_waveAt = os.clock(),
+		_lastWave = wave,
+		_runId = world.matchId(),
+		_result = nil,
+		_wave = {},
+		_end = {},
+		_run = {},
+		_connections = {},
+		_poll = nil,
+	}
+	local impl = setmetatable(self, Match) :: Impl
+
+	local endEvent = world.endGameEvent()
+	if endEvent then
+		table.insert(
+			self._connections,
+			endEvent.OnClientEvent:Connect(function(won: any, hasNext: any)
+				local result: Result = { won = won == true, hasNext = hasNext == true }
+				self._result = result
+				fire(self._end, result)
+			end)
+		)
+	end
+
+	self._poll = task.spawn(function()
+		while true do
+			local runId = world.matchId()
+			if runId ~= self._runId then
+				self._runId = runId
+				self._result = nil
+				self._startedAt = nil
+				self._lastWave = 0
+				self._waveAt = os.clock()
+				fire(self._run, runId)
+			end
+			local now = world.wave()
+			if now ~= self._lastWave then
+				self._lastWave = now
+				self._waveAt = os.clock()
+				if now >= 1 and self._startedAt == nil then
+					self._startedAt = os.clock()
+				end
+				fire(self._wave, now)
+			end
+			task.wait(POLL)
+		end
+	end)
+
+	return (impl :: any) :: Match
+end
+
+function Match.stageId(_self: Impl): string?
+	return world.stageId()
+end
+
+function Match.elapsed(self: Impl): number
+	return if self._startedAt then os.clock() - self._startedAt else 0
+end
+
+function Match.waveElapsed(self: Impl): number
+	return os.clock() - self._waveAt
+end
+
+function Match.wave(self: Impl): number
+	return self._lastWave
+end
+
+function Match.started(self: Impl): boolean
+	return self._lastWave >= 1
+end
+
+function Match.result(self: Impl): Result?
+	return self._result
+end
+
+function Match.runId(self: Impl): number
+	return self._runId
+end
+
+function Match.onWave(self: Impl, fn: (wave: number) -> ()): () -> ()
+	table.insert(self._wave, fn)
+	return remove(self._wave, fn)
+end
+
+function Match.onEnd(self: Impl, fn: (result: Result) -> ()): () -> ()
+	table.insert(self._end, fn)
+	return remove(self._end, fn)
+end
+
+function Match.onRun(self: Impl, fn: (runId: number) -> ()): () -> ()
+	table.insert(self._run, fn)
+	return remove(self._run, fn)
+end
+
+function Match.destroy(self: Impl)
+	for _, connection in self._connections do
+		connection:Disconnect()
+	end
+	table.clear(self._connections)
+	if self._poll and coroutine.status(self._poll) ~= "dead" then
+		pcall(task.cancel, self._poll)
+	end
+	table.clear(self._wave)
+	table.clear(self._end)
+	table.clear(self._run)
+end
+
+return match
+end
+
+__bundleModules["games/animecrossover/macro/live"] = function()
+--!strict
+-- the macro player's World over the real game, and the recorder's eyes. checked live 2026-11-28 on w01s01:
+--   PlaceUnit answers (true, _, model); the model sits at workspace.Units.<folder>.<model> with Values.UnitID,
+--   Values.HMRPOrigin (the exact root position the place was sent with), Values.Targeting, Values.Sold and
+--   Values.UpgradeValues.Path1Upgrades / Path2Upgrades (next upgrade index, starts at 1)
+--
+-- recording watches those values instead of hooking anything: a new model of ours is a place, a path counter
+-- rising is an upgrade on that path, Targeting changing is a target step, Sold / removal is a sell. a queued
+-- "Phantom" unit (placed without the coins) is recorded when it turns real
+
+local sottoro = __bundleRequire("sottoro")
+local match = __bundleRequire("games/animecrossover/match")
+local player = __bundleRequire("games/animecrossover/macro/player")
+local recorder = __bundleRequire("games/animecrossover/macro/recorder")
+local world = __bundleRequire("games/animecrossover/world")
+
+local live = {}
+
+function live.world(currentMatch: match.Match): player.World
+	return {
+		money = world.money,
+		wave = function(): number
+			return world.wave()
+		end,
+		elapsed = function(): number
+			return currentMatch:elapsed()
+		end,
+		waveElapsed = function(): number
+			return currentMatch:waveElapsed()
+		end,
+		resolve = function(unitId: string): any?
+			return world.slotFor(unitId)
+		end,
+		placeCost = function(slot: any): number?
+			return world.placeCost(slot)
+		end,
+		placeBlocked = function(slot: any): boolean
+			local fresh = world.slotFor(slot.unitId)
+			return fresh ~= nil and fresh.placements > 0 and fresh.placed >= fresh.placements
+		end,
+		place = function(slot: any, pos: { number }): (any, string?)
+			local fresh = world.slotFor(slot.unitId) or slot
+			return world.place(fresh, Vector3.new(pos[1], pos[2], pos[3]))
+		end,
+		alive = function(model: any): boolean
+			return world.alive(model)
+		end,
+		upgradeCost = function(model: any, path: number): number?
+			return world.upgradeCost(model, path)
+		end,
+		upgrade = function(model: any, path: number): (boolean, string?)
+			return world.upgrade(model, path)
+		end,
+		sell = function(model: any): boolean
+			return world.sell(model)
+		end,
+		target = function(model: any, mode: any): boolean
+			return type(mode) == "string" and world.setTarget(model, mode)
+		end,
+		skip = function(): boolean
+			return world.startNextWave()
+		end,
+	}
+end
+
+type Watch = { stop: () -> () }
+
+local function vectorOf(value: any): { number }?
+	if typeof(value) == "Vector3" then
+		return { value.X, value.Y, value.Z }
+	end
+	return nil
+end
+
+-- watches our units and feeds the recorder. models already standing when it starts are left untagged
+function live.record(rec: recorder.Recorder): Watch
+	local connections: { RBXScriptConnection } = {}
+	local perModel: { [Instance]: { RBXScriptConnection } } = {}
+	local known: { [Instance]: boolean } = {}
+
+	local function drop(model: Instance)
+		for _, connection in perModel[model] or {} do
+			connection:Disconnect()
+		end
+		perModel[model] = nil
+	end
+
+	local function sold(model: Instance)
+		if rec:tagOf(model) then
+			rec:sell(model)
+		end
+		drop(model)
+	end
+
+	local function track(model: Instance)
+		local values = model:FindFirstChild("Values")
+		local unitId = world.unitValue(model, "UnitID")
+		local pos = vectorOf(world.unitValue(model, "HMRPOrigin"))
+		if not values or type(unitId) ~= "string" or not pos then
+			return
+		end
+		local slot = world.slotFor(unitId)
+		rec:place(unitId, model, pos, slot and world.placeCost(slot))
+
+		local list: { RBXScriptConnection } = {}
+		perModel[model] = list
+		local upgrades = values:FindFirstChild("UpgradeValues")
+		for path = 1, 2 do
+			local counter = upgrades and upgrades:FindFirstChild("Path" .. path .. "Upgrades")
+			if counter and counter:IsA("ValueBase") then
+				local last = tonumber((counter :: any).Value) or 1
+				table.insert(
+					list,
+					(counter :: any).Changed:Connect(function(value: any)
+						local now = tonumber(value) or last
+						for _ = last + 1, now do
+							rec:upgrade(model, path, nil)
+						end
+						last = now
+					end)
+				)
+			end
+		end
+		local targeting = values:FindFirstChild("Targeting")
+		if targeting and targeting:IsA("ValueBase") then
+			table.insert(
+				list,
+				(targeting :: any).Changed:Connect(function(mode: any)
+					if type(mode) == "string" then
+						rec:target(model, mode)
+					end
+				end)
+			)
+		end
+		local soldValue = values:FindFirstChild("Sold")
+		if soldValue and soldValue:IsA("ValueBase") then
+			table.insert(
+				list,
+				(soldValue :: any).Changed:Connect(function(value: any)
+					if value == true then
+						sold(model)
+					end
+				end)
+			)
+		end
+		table.insert(
+			list,
+			model.AncestryChanged:Connect(function()
+				if model.Parent == nil and perModel[model] then
+					sold(model)
+				end
+			end)
+		)
+	end
+
+	local function consider(model: Instance)
+		if known[model] or not model:IsA("Model") or not model:FindFirstChild("Values") then
+			return
+		end
+		if not world.isMine(model) then
+			return
+		end
+		if model:GetAttribute("Phantom") == true then
+			-- queued until affordable: recorded once the server makes it real
+			local waiting: RBXScriptConnection
+			waiting = model:GetAttributeChangedSignal("Phantom"):Connect(function()
+				if model:GetAttribute("Phantom") ~= true then
+					waiting:Disconnect()
+					consider(model)
+				end
+			end)
+			table.insert(connections, waiting)
+			return
+		end
+		known[model] = true
+		track(model)
+	end
+
+	-- what stands now is untagged; actions on it count as untracked
+	for _, model in world.myUnits() do
+		known[model] = true
+	end
+
+	local units = workspace:FindFirstChild("Units")
+	if units then
+		table.insert(
+			connections,
+			units.DescendantAdded:Connect(function(child: Instance)
+				if child:IsA("Model") then
+					-- Values and its children replicate a moment after the model
+					task.delay(0.1, function()
+						sottoro.await.when(function()
+							return child:FindFirstChild("Values") ~= nil
+								and world.unitValue(child, "HMRPOrigin") ~= nil
+								and world.unitValue(child, "PlayerID") ~= nil
+						end, 3)
+						consider(child)
+					end)
+				end
+			end)
+		)
+	end
+
+	return {
+		stop = function()
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+			table.clear(connections)
+			for model in perModel do
+				drop(model)
+			end
+		end,
+	}
+end
+
+return live
+end
+
+__bundleModules["games/animecrossover/macro/library"] = function()
+--!strict
+-- the macros on disk and which one plays where. one json file per macro under <folder>/macros, so a
+-- user can drop a file a friend sent straight into the folder; a bindings file maps a stage (level id)
+-- or a mode to the macro that plays there
+--
+-- the lookup order when a run starts: the exact level, then the run's mode, then the default. that is
+-- what makes "stage macros" work without the user picking a macro before every run
+
+local format = __bundleRequire("games/animecrossover/macro/format")
+
+local library = {}
+
+type Files = {
+	read: (path: string) -> string?,
+	write: (path: string, contents: string) -> boolean,
+	exists: (path: string) -> boolean,
+	delete: (path: string) -> boolean,
+	list: (folder: string) -> { string },
+}
+
+type Bindings = {
+	-- level id -> macro name
+	levels: { [string]: string },
+	-- mode name (story, raid, portal, infinite, challenge, dungeon, contract, event) -> macro name
+	modes: { [string]: string },
+	default: string?,
+}
+
+type Library = {
+	folder: string,
+	names: (self: Library) -> { string },
+	load: (self: Library, name: string) -> (format.Macro?, string?),
+	save: (self: Library, macro: format.Macro) -> (boolean, string?),
+	delete: (self: Library, name: string) -> boolean,
+	rename: (self: Library, from: string, to: string) -> (boolean, string?),
+	exists: (self: Library, name: string) -> boolean,
+	import: (self: Library, text: string, name: string?) -> (format.Macro?, string?),
+	export: (self: Library, name: string) -> (string?, string?),
+	bindings: (self: Library) -> Bindings,
+	bind: (self: Library, kind: "level" | "mode" | "default", key: string?, macroName: string?) -> (),
+	pick: (self: Library, levelId: string?, mode: string?) -> (string?, string?),
+}
+
+type Fields = {
+	folder: string,
+	_files: Files,
+	_json: format.Json,
+	_bindings: Bindings?,
+}
+
+local Library = {}
+Library.__index = Library
+
+type Impl = typeof(setmetatable({} :: Fields, Library))
+
+local MAX_NAME = 60
+
+-- a macro name becomes a file name: anything outside a plain set is replaced, and it is trimmed
+function library.cleanName(name: string): string
+	local cleaned = string.gsub(name, "[^%w%s%-_%.%(%)]", "_")
+	cleaned = string.gsub(cleaned, "^%s+", "")
+	cleaned = string.gsub(cleaned, "%s+$", "")
+	cleaned = string.gsub(cleaned, "^%.+", "_")
+	if #cleaned > MAX_NAME then
+		cleaned = string.sub(cleaned, 1, MAX_NAME)
+	end
+	return cleaned
+end
+
+function library.new(folder: string, files: Files, json: format.Json): Library
+	local self: Fields = { folder = folder, _files = files, _json = json }
+	return (setmetatable(self, Library) :: any) :: Library
+end
+
+local function macroPath(self: Impl, name: string): string
+	return self.folder .. "/macros/" .. library.cleanName(name) .. ".json"
+end
+
+local function bindingsPath(self: Impl): string
+	return self.folder .. "/bindings.json"
+end
+
+function Library.names(self: Impl): { string }
+	local out = {}
+	for _, path in self._files.list(self.folder .. "/macros") do
+		local name = string.match(path, "([^/\\]+)%.json$")
+		if name then
+			table.insert(out, name)
+		end
+	end
+	table.sort(out, function(a, b)
+		return string.lower(a) < string.lower(b)
+	end)
+	return out
+end
+
+function Library.exists(self: Impl, name: string): boolean
+	return self._files.exists(macroPath(self, name))
+end
+
+function Library.load(self: Impl, name: string): (format.Macro?, string?)
+	local text = self._files.read(macroPath(self, name))
+	if not text then
+		return nil, "no macro called " .. name
+	end
+	local macro, problem = format.decode(text, self._json)
+	if not macro then
+		return nil, name .. ": " .. tostring(problem)
+	end
+	-- the file name wins over the name inside, so a renamed file loads under its new name
+	macro.name = name
+	return macro, nil
+end
+
+function Library.save(self: Impl, macro: format.Macro): (boolean, string?)
+	local name = library.cleanName(macro.name)
+	if name == "" then
+		return false, "the macro needs a name"
+	end
+	macro.name = name
+	local problem = format.validate(macro)
+	if problem then
+		return false, problem
+	end
+	if not self._files.write(macroPath(self, name), format.encode(macro, self._json)) then
+		return false, "the executor refused to write the file"
+	end
+	return true, nil
+end
+
+-- bindings that pointed at a deleted macro are dropped with it
+local function forget(self: Impl, name: string)
+	local bindings = self:bindings()
+	for key, value in bindings.levels do
+		if value == name then
+			bindings.levels[key] = nil
+		end
+	end
+	for key, value in bindings.modes do
+		if value == name then
+			bindings.modes[key] = nil
+		end
+	end
+	if bindings.default == name then
+		bindings.default = nil
+	end
+end
+
+local function saveBindings(self: Impl)
+	self._files.write(bindingsPath(self), self._json.encode(self:bindings()))
+end
+
+function Library.delete(self: Impl, name: string): boolean
+	local ok = self._files.delete(macroPath(self, name))
+	if ok then
+		forget(self, name)
+		saveBindings(self)
+	end
+	return ok
+end
+
+function Library.rename(self: Impl, from: string, to: string): (boolean, string?)
+	local macro, problem = self:load(from)
+	if not macro then
+		return false, problem
+	end
+	local target = library.cleanName(to)
+	if target == "" then
+		return false, "the macro needs a name"
+	end
+	if self:exists(target) then
+		return false, target .. " already exists"
+	end
+	macro.name = target
+	local ok, why = self:save(macro)
+	if not ok then
+		return false, why
+	end
+	self._files.delete(macroPath(self, from))
+	local bindings = self:bindings()
+	for key, value in bindings.levels do
+		if value == from then
+			bindings.levels[key] = target
+		end
+	end
+	for key, value in bindings.modes do
+		if value == from then
+			bindings.modes[key] = target
+		end
+	end
+	if bindings.default == from then
+		bindings.default = target
+	end
+	saveBindings(self)
+	return true, nil
+end
+
+-- an import never overwrites: a clash gets " (2)", " (3)" ...
+local function freeName(self: Impl, wanted: string): string
+	local base = library.cleanName(wanted)
+	if base == "" then
+		base = "imported"
+	end
+	if not self:exists(base) then
+		return base
+	end
+	local n = 2
+	while self:exists(base .. " (" .. n .. ")") do
+		n += 1
+	end
+	return base .. " (" .. n .. ")"
+end
+
+function Library.import(self: Impl, text: string, name: string?): (format.Macro?, string?)
+	local macro, problem = format.decode(text, self._json)
+	if not macro then
+		return nil, problem
+	end
+	macro.name = freeName(self, if name and name ~= "" then name else macro.name)
+	local ok, why = self:save(macro)
+	if not ok then
+		return nil, why
+	end
+	return macro, nil
+end
+
+function Library.export(self: Impl, name: string): (string?, string?)
+	local macro, problem = self:load(name)
+	if not macro then
+		return nil, problem
+	end
+	return format.encode(macro, self._json), nil
+end
+
+function Library.bindings(self: Impl): Bindings
+	if self._bindings then
+		return self._bindings
+	end
+	local loaded: Bindings = { levels = {}, modes = {} }
+	local text = self._files.read(bindingsPath(self))
+	if text then
+		local ok, value = pcall(self._json.decode, text)
+		if ok and type(value) == "table" then
+			if type(value.levels) == "table" then
+				loaded.levels = value.levels
+			end
+			if type(value.modes) == "table" then
+				loaded.modes = value.modes
+			end
+			if type(value.default) == "string" then
+				loaded.default = value.default
+			end
+		end
+	end
+	self._bindings = loaded
+	return loaded
+end
+
+-- macroName nil clears the binding
+function Library.bind(self: Impl, kind: "level" | "mode" | "default", key: string?, macroName: string?)
+	local bindings = self:bindings()
+	if kind == "default" then
+		bindings.default = macroName
+	elseif kind == "level" and key then
+		(bindings.levels :: any)[key] = macroName
+	elseif kind == "mode" and key then
+		(bindings.modes :: any)[key] = macroName
+	end
+	saveBindings(self)
+end
+
+-- the macro for this run and why it was chosen. a binding to a macro that no longer exists is passed
+-- over, so a deleted file falls through to the next rule instead of failing the run
+function Library.pick(self: Impl, levelId: string?, mode: string?): (string?, string?)
+	local bindings = self:bindings()
+	local byLevel = if levelId then bindings.levels[levelId] else nil
+	if byLevel and self:exists(byLevel) then
+		return byLevel, "stage " .. tostring(levelId)
+	end
+	local byMode = if mode then bindings.modes[mode] else nil
+	if byMode and self:exists(byMode) then
+		return byMode, "mode " .. tostring(mode)
+	end
+	local default = bindings.default
+	if default and self:exists(default) then
+		return default, "default"
+	end
+	return nil, nil
+end
+
+return library
+end
+
+__bundleModules["games/animecrossover/lobby/joiner"] = function()
+--!strict
+-- the Join tab: auto join a story stage from the lobby, either a picked stage and difficulty or story
+-- progression (the first stage not cleared yet, Normal first, up to a chosen difficulty)
+--
+-- the join is the game's own room flow, sped up: the character is put on a free story room's HitBox instead of
+-- walking there, then SelectStage and StartTeleport go out as the room's buttons send them. verified live
+-- 2026-11-28 on w01s01 Normal (world.luau has the details)
+
+local sottoro = __bundleRequire("sottoro")
+local rules = __bundleRequire("games/animecrossover/rules")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+
+local joiner = {}
+
+type Deps = {
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	ready: (fn: () -> ()) -> (),
+}
+
+local JOB = "animecrossover/lobby/join"
+
+-- seconds before a join fires (time to switch it off), between attempts, and per step of the room flow
+local JOIN_DELAY = 5
+local RETRY = 8
+local ROOM_WAIT = 4
+local TELEPORT_WAIT = 25
+
+local MODES = { "Story progression", "Pick a stage" }
+
+function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy: () -> () }
+	local join, status = boxes.join, boxes.status
+
+	local stages = if world.isLobby() then world.storyStages() else {}
+	local labels: { string } = {}
+	local byLabel: { [string]: world.Stage } = {}
+	for _, stage in stages do
+		if not stage.infinite then
+			local label = string.format("%s %d: %s", stage.worldName, stage.number, stage.name)
+			table.insert(labels, label)
+			byLabel[label] = stage
+		end
+	end
+	local difficulties = world.difficulties()
+
+	join:toggle("enabled", {
+		Text = "Auto join",
+		Default = false,
+		Tooltip = "Joins from the lobby a few seconds after it loads. Turn it off to stay in the lobby",
+	})
+	join:dropdown("mode", {
+		Text = "Join",
+		Values = MODES,
+		Default = "Story progression",
+		Tooltip = "Story progression plays the first stage you have not cleared, Normal everywhere first",
+	})
+	join:dropdown("upTo", {
+		Text = "Clear up to",
+		Values = difficulties,
+		Default = "Normal",
+		Tooltip = "Story progression: the highest difficulty to clear every stage on",
+	})
+	join:dropdown("stage", {
+		Text = "Stage",
+		Values = labels,
+		Default = labels[1],
+		AllowNull = true,
+		Tooltip = "Pick a stage: the stage to join every time",
+	})
+	join:dropdown("difficulty", {
+		Text = "Difficulty",
+		Values = difficulties,
+		Default = "Normal",
+		Tooltip = "Pick a stage: its difficulty. Locked ones are refused by the game",
+	})
+	local statusLabel = status:label(if world.isLobby() then "Idle" else "In a match", true)
+
+	local function off(): boolean
+		return not join.toggles.enabled.Value or not world.isLobby()
+	end
+
+	local function choose(): (world.Stage?, string?, string?)
+		if join.options.mode.Value == "Pick a stage" then
+			local stage = byLabel[join.options.stage.Value or ""]
+			if not stage then
+				return nil, nil, "pick a stage"
+			end
+			return stage, join.options.difficulty.Value or "Normal", nil
+		end
+		local cleared = world.storyCleared()
+		if not cleared then
+			return nil, nil, "could not read your clears"
+		end
+		local views = {}
+		for _, stage in stages do
+			table.insert(views, stage)
+		end
+		local picked, difficulty =
+			rules.nextStory(views :: any, cleared, difficulties, join.options.upTo.Value or "Normal")
+		if not picked then
+			return nil, nil, "every stage is cleared up to " .. tostring(join.options.upTo.Value)
+		end
+		return picked :: any, difficulty, nil
+	end
+
+	-- one attempt at the room flow; false and why when a step did not happen
+	local function attempt(stage: world.Stage, difficulty: string): (boolean, string?)
+		if world.chamber() == nil then
+			local room = world.freeStoryRoom()
+			if not room then
+				return false, "no free story room"
+			end
+			world.enterRoom(room)
+			local entered = await.when(function()
+				if world.chamber() ~= nil then
+					return true
+				end
+				-- the touch is read by the server's physics: stand on it again until it counts
+				world.enterRoom(room)
+				return false
+			end, ROOM_WAIT, { abort = off })
+			if not entered then
+				return false, "the room did not take you"
+			end
+		end
+		local room = world.chamber() :: Instance
+		world.selectStage(stage, difficulty)
+		local picked = await.when(function()
+			local code, stageId = world.roomStatus(room)
+			return code == 2 and stageId == stage.id
+		end, ROOM_WAIT, { abort = off })
+		if not picked then
+			world.exitRoom()
+			return false, stage.id .. " " .. difficulty .. " was not accepted (locked?)"
+		end
+		statusLabel:SetText("Starting " .. stage.name .. " (" .. stage.id .. ") on " .. difficulty)
+		world.startTeleport()
+		-- a teleport takes this script with it; still here after the wait means it did not start
+		await.seconds(TELEPORT_WAIT, { abort = off })
+		if off() then
+			return true, nil
+		end
+		world.exitRoom()
+		return false, "the teleport did not start"
+	end
+
+	local function run()
+		if off() then
+			statusLabel:SetText(if world.isLobby() then "Idle" else "In a match")
+			return
+		end
+		deps.jobs:run(JOB, function()
+			await.when(function()
+				return world.root() ~= nil
+			end, 60, { abort = off })
+			for left = JOIN_DELAY, 1, -1 do
+				statusLabel:SetText("Joining in " .. left .. " s")
+				if not await.seconds(1, { abort = off }) then
+					statusLabel:SetText("Idle")
+					return
+				end
+			end
+			while not off() do
+				local stage, difficulty, why = choose()
+				if not stage then
+					statusLabel:SetText(tostring(why))
+					await.seconds(RETRY * 2, { abort = off })
+				else
+					statusLabel:SetText("Joining " .. stage.name .. " (" .. stage.id .. ") on " .. tostring(difficulty))
+					local ok, problem = attempt(stage, difficulty :: string)
+					if not ok then
+						statusLabel:SetText("Retrying: " .. tostring(problem))
+						await.seconds(RETRY, { abort = off })
+					end
+				end
+			end
+		end)
+	end
+
+	join.toggles.enabled:OnChanged(function()
+		if join.toggles.enabled.Value then
+			run()
+		else
+			deps.jobs:cancel(JOB)
+			statusLabel:SetText("Idle")
+		end
+	end)
+	deps.ready(run)
+
+	return {
+		destroy = function()
+			deps.jobs:cancel(JOB)
+		end,
+	}
+end
+
+return joiner
+end
+
+__bundleModules["games/animecrossover/rules"] = function()
+--!strict
+-- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
+
+local rules = {}
+
+type StageView = { id: string, infinite: boolean }
+
+-- index of a difficulty in the game's order, 0 for none / unknown
+function rules.difficultyIndex(order: { string }, name: string?): number
+	if not name then
+		return 0
+	end
+	return table.find(order, name) or 0
+end
+
+-- story progression: the first stage (in play order) not yet cleared on a difficulty, walking difficulties
+-- from Normal up to `upTo`. cleared[stageId] is the highest difficulty cleared there. infinite stages are
+-- never picked. nil when everything up to `upTo` is cleared
+function rules.nextStory(
+	stages: { StageView },
+	cleared: { [string]: string },
+	order: { string },
+	upTo: string
+): (StageView?, string?)
+	local limit = rules.difficultyIndex(order, upTo)
+	for index = 1, limit do
+		local difficulty = order[index]
+		for _, stage in stages do
+			if not stage.infinite and rules.difficultyIndex(order, cleared[stage.id]) < index then
+				return stage, difficulty
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- the game unlocks one difficulty past the highest cleared (StageInfo.is_difficulty_unlocked)
+function rules.difficultyUnlocked(order: { string }, cleared: string?, wanted: string): boolean
+	local index = rules.difficultyIndex(order, wanted)
+	return index > 0 and index <= rules.difficultyIndex(order, cleared) + 1
+end
+
+-- what to send when a run ends, in order: the first the game accepts wins. "next" only after a win with a
+-- next level (the game hides the button otherwise)
+type EndPrefs = { action: string, won: boolean, hasNext: boolean }
+
+function rules.endChoice(prefs: EndPrefs): string?
+	if prefs.action == "Next stage" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "replay"
+	elseif prefs.action == "Replay" then
+		return "replay"
+	elseif prefs.action == "Lobby" then
+		return "backToLobby"
+	elseif prefs.action == "Next stage, lobby when none" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "backToLobby"
+	end
+	return nil
+end
+
+rules.END_ACTIONS = { "Next stage", "Next stage, lobby when none", "Replay", "Lobby" }
+
+-- skip votes stop at the wave limit; 0 = no limit
+function rules.shouldSkip(wave: number, skipUntil: number): boolean
+	return skipUntil <= 0 or wave < skipUntil
+end
+
+return rules
+end
+
+__bundleModules["games/animecrossover/run/automation"] = function()
+--!strict
+-- the Run tab: start the match, skip waves, and what to do when a run ends. StartNextWave:FireServer() both
+-- readies wave 1 and votes to skip, exactly as the game's own Auto Start / Auto Skip settings send it
+-- (StartNextWaveContext); the end choice is PostEndGameClient's "nextLevel" / "replay" / "backToLobby".
+-- checked live 2026-11-28 on w01s01: start moved wave 0 -> 1, replay reset the match in place
+
+local sottoro = __bundleRequire("sottoro")
+local match = __bundleRequire("games/animecrossover/match")
+local rules = __bundleRequire("games/animecrossover/rules")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+
+local automation = {}
+
+type Deps = {
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	ready: (fn: () -> ()) -> (),
+	match: match.Match?,
+}
+
+local START_JOB = "animecrossover/run/start"
+local SKIP_JOB = "animecrossover/run/skip"
+local END_JOB = "animecrossover/run/end"
+-- seconds between end votes, so a vote the server ignored is sent again
+local END_RETRY = 6
+local TICK = 0.5
+
+function automation.build(boxes: { start: any, waves: any, finish: any }, deps: Deps): { destroy: () -> () }
+	local start, waves, finish = boxes.start, boxes.waves, boxes.finish
+	local currentMatch = deps.match
+
+	start:toggle("autoStart", { Text = "Auto start", Default = false, Tooltip = "Readies wave 1 by itself" })
+	start:slider("startDelay", {
+		Text = "Start after",
+		Default = 3,
+		Min = 0,
+		Max = 30,
+		Rounding = 0,
+		Suffix = "s",
+		Tooltip = "Seconds after the match loads, so a macro or you can place first",
+	})
+
+	waves:toggle("skip", { Text = "Auto skip waves", Default = false })
+	waves:slider("skipDelay", { Text = "Skip after", Default = 2, Min = 0, Max = 20, Rounding = 0, Suffix = "s" })
+	waves:slider("skipUntil", {
+		Text = "Stop skipping at wave",
+		Default = 0,
+		Min = 0,
+		Max = 100,
+		Rounding = 0,
+		Tooltip = "0 skips every wave",
+	})
+
+	finish:toggle("enabled", { Text = "Act when the run ends", Default = false })
+	finish:dropdown("action", {
+		Text = "Then",
+		Values = rules.END_ACTIONS,
+		Default = "Next stage",
+		Tooltip = "Next stage replays a stage you lost. The lobby lets Auto join pick the next one",
+	})
+	finish:slider("endDelay", { Text = "After", Default = 3, Min = 1, Max = 30, Rounding = 0, Suffix = "s" })
+	local finishLabel = finish:label("", true)
+
+	local connections: { () -> () } = {}
+	local ticking: thread? = nil
+
+	local function runEnd(result: match.Result)
+		if not finish.toggles.enabled.Value then
+			return
+		end
+		local choice = rules.endChoice({
+			action = finish.options.action.Value or "Next stage",
+			won = result.won,
+			hasNext = result.hasNext,
+		})
+		if not choice then
+			return
+		end
+		deps.jobs:run(END_JOB, function()
+			local matchNow = currentMatch :: match.Match
+			local runId = matchNow:runId()
+			finishLabel:SetText((if result.won then "Won" else "Lost") .. ", sending " .. choice)
+			await.seconds(finish.options.endDelay.Value)
+			-- sent again until the run resets or the teleport takes us
+			while finish.toggles.enabled.Value and matchNow:runId() == runId do
+				world.endVote(choice)
+				await.seconds(END_RETRY)
+			end
+		end)
+	end
+
+	local function tick()
+		local matchNow = currentMatch
+		if not matchNow then
+			return
+		end
+		local wave = world.wave()
+		if start.toggles.autoStart.Value and wave == 0 and world.voteOpen() and not deps.jobs:busy(START_JOB) then
+			local runId = matchNow:runId()
+			deps.jobs:run(START_JOB, function()
+				await.seconds(start.options.startDelay.Value, {
+					abort = function()
+						return not start.toggles.autoStart.Value
+					end,
+				})
+				if start.toggles.autoStart.Value and world.wave() == 0 and matchNow:runId() == runId then
+					world.startNextWave()
+				end
+				-- one vote per run start; the next run resets wave to 0
+				await.when(function()
+					return world.wave() > 0 or matchNow:runId() ~= runId
+				end, 30)
+			end)
+		end
+		if
+			waves.toggles.skip.Value
+			and wave >= 1
+			and world.voteOpen()
+			and matchNow:result() == nil
+			and rules.shouldSkip(wave, waves.options.skipUntil.Value)
+			and not deps.jobs:busy(SKIP_JOB)
+		then
+			deps.jobs:run(SKIP_JOB, function()
+				await.seconds(waves.options.skipDelay.Value)
+				if world.wave() == wave and world.voteOpen() then
+					world.startNextWave()
+				end
+				-- one vote per wave
+				await.when(function()
+					return world.wave() ~= wave
+				end, 60)
+			end)
+		end
+	end
+
+	if currentMatch then
+		table.insert(connections, currentMatch:onEnd(runEnd))
+		ticking = task.spawn(function()
+			while true do
+				pcall(tick)
+				task.wait(TICK)
+			end
+		end)
+	else
+		finishLabel:SetText("Works inside a match")
+	end
+
+	return {
+		destroy = function()
+			for _, disconnect in connections do
+				disconnect()
+			end
+			if ticking and coroutine.status(ticking) ~= "dead" then
+				pcall(task.cancel, ticking)
+			end
+			deps.jobs:cancel(START_JOB)
+			deps.jobs:cancel(SKIP_JOB)
+			deps.jobs:cancel(END_JOB)
+		end,
+	}
+end
+
+return automation
+end
+
+return __bundleRequire("games/animecrossover/animecrossover")

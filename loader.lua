@@ -10,6 +10,7 @@ local games = {
     [{13190091082, 11599532987}] = {"https://raw.githubusercontent.com/TrickyAH/Scripts/main/wisteria_2.lua"},
     [{79389059854988}] = {"https://raw.githubusercontent.com/TrickyAH/Scripts/main/my_anime_mine.lua"},
     [{74183246285569, 82739382053686}] = {"https://raw.githubusercontent.com/TrickyAH/Scripts/main/steal_a_superpower.lua"},
+    [{17399149936, 17399170300}] = {"https://raw.githubusercontent.com/TrickyAH/Scripts/main/anime_crossover_defense.lua"},
 }
 
 for ids, urls in next, games do
