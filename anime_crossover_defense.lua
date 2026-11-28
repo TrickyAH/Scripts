@@ -6388,6 +6388,7 @@ __bundleModules["games/animecrossover/animecrossover"] = function()
 
 local autoplayModule = __bundleRequire("games/animecrossover/autoplay/engine")
 local automationModule = __bundleRequire("games/animecrossover/run/automation")
+local debugLog = __bundleRequire("games/animecrossover/debug")
 local joinerModule = __bundleRequire("games/animecrossover/lobby/joiner")
 local match = __bundleRequire("games/animecrossover/match")
 local panel = __bundleRequire("games/animecrossover/macro/panel")
@@ -6517,7 +6518,30 @@ summons = summonModule.build({
 
 ui:sessionPanel("Player", "left")
 
+-- the log testers paste back (debug.luau): playback, recordings, auto join and summon, run results and errors
+debugLog.start(folder, "0.2.0")
+if currentMatch then
+	currentMatch:onEnd(function(result)
+		debugLog.log("run", if result.won then "the run was won" else "the run was lost")
+	end)
+end
+local debugBox = ui:groupbox("Player", "right", "Debug log", "bug")
+debugBox:label("Testing? Press Copy debug log and send what it copied to the developer.", true)
+debugBox:button("Copy debug log", function()
+	local text = debugLog.text()
+	if sottoro.capability.get().clipboard(text) then
+		hub.notify("Debug log", "Copied " .. #string.split(text, "\n") .. " lines")
+	else
+		hub.notify("Debug log", "No clipboard here; the file is " .. folder .. "/debug.log")
+	end
+end)
+debugBox:button("Clear debug log", function()
+	debugLog.clear()
+	hub.notify("Debug log", "Cleared")
+end)
+
 hub.maid:add(function()
+	debugLog.stop()
 	for _, object in { join, macros, autoplay, run, unitControls, summons, alerts } :: { any } do
 		pcall(object.destroy, object)
 	end
@@ -8265,7 +8289,8 @@ function sottoro.init(spec: any): any
 			function control:SetValues(values: { string })
 				local merged = table.clone(values)
 				local current = Library.settings[full]
-				if type(current) == "string" and current ~= "" and not table.find(merged, current) then
+				-- only a list built from files or the game keeps a pick it no longer offers (keepPicks, as in sottoro)
+				if info.keepPicks and type(current) == "string" and current ~= "" and not table.find(merged, current) then
 					table.insert(merged, current)
 				end
 				choices = merged
@@ -9103,6 +9128,7 @@ __bundleModules["games/animecrossover/lobby/summon"] = function()
 local sottoro = __bundleRequire("sottoro")
 local rules = __bundleRequire("games/animecrossover/rules")
 local world = __bundleRequire("games/animecrossover/world")
+local debugLog = __bundleRequire("games/animecrossover/debug")
 
 local await = sottoro.await
 local services = sottoro.services
@@ -9212,6 +9238,16 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 		Tooltip = "Gems (or Ethereal Coins) never spent",
 	})
 	local statusLabel = run:label(if world.isLobby() then "Idle" else "In a match: summons run in the lobby", true)
+	do
+		-- every status line also goes to the debug log
+		local inner = statusLabel
+		statusLabel = {
+			SetText = function(_self: any, text: string)
+				debugLog.log("summon", text)
+				inner:SetText(text)
+			end,
+		} :: any
+	end
 
 	wanted:dropdown("units", {
 		Text = "Wanted units",
@@ -9451,6 +9487,140 @@ end
 return summon
 end
 
+__bundleModules["games/animecrossover/debug"] = function()
+--!strict
+-- the debug log testers paste back: what playback did, skipped and why, what each recording kept, what auto join
+-- and auto summon tried, how runs ended, and every script warning or error. kept in <folder>/debug.log so it
+-- survives the lobby <-> match teleports; the Player tab copies it to the clipboard and clears it
+
+local sottoro = __bundleRequire("sottoro")
+
+local debugLog = {}
+
+local MAX_LINES = 1500
+-- buffered lines are written this often, so a busy playback does not write a file every step
+local FLUSH_EVERY = 2
+
+local path: string? = nil
+local store: any = nil
+local buffer: { string } = {}
+local lastByKind: { [string]: string } = {}
+local flusher: thread? = nil
+local errorWatch: RBXScriptConnection? = nil
+
+local function where(): string
+	local ok, text = pcall(function()
+		local storage = game:GetService("ReplicatedStorage")
+		local rules = storage:FindFirstChild("ReplicatedInfoFolder")
+		rules = rules and rules:FindFirstChild("GameRules")
+		if not rules then
+			return "lobby"
+		end
+		local stage = rules:FindFirstChild("StageID")
+		local waves = rules:FindFirstChild("TotalWaves")
+		local wave = waves and waves:FindFirstChild("CurrentWave")
+		local stats = game:GetService("Players").LocalPlayer:FindFirstChild("leaderstats")
+		local coins = stats and stats:FindFirstChild("Coins")
+		return string.format(
+			"%s w%s c%s",
+			tostring(stage and (stage :: any).Value or "?"),
+			tostring(wave and (wave :: any).Value or "?"),
+			tostring(coins and math.floor((coins :: any).Value) or "?")
+		)
+	end)
+	return if ok then text else "?"
+end
+
+local function flush()
+	if #buffer == 0 or not store or not path then
+		return
+	end
+	local old = store.read(path) or ""
+	local text = old .. table.concat(buffer, "\n") .. "\n"
+	table.clear(buffer)
+	-- keep the newest MAX_LINES
+	local lines = string.split(text, "\n")
+	if #lines > MAX_LINES then
+		text = table.concat(lines, "\n", #lines - MAX_LINES + 1)
+	end
+	store.write(path, text)
+end
+
+-- starts the log: the file, the flush loop and the error watch. a no-op when the executor has no files
+function debugLog.start(folder: string, version: string)
+	store = sottoro.files.detect()
+	if not store then
+		return
+	end
+	path = folder .. "/debug.log"
+	debugLog.log(
+		"start",
+		"loaded v" .. version .. " in " .. (if game.PlaceId == 17399149936 then "the lobby" else "a match")
+	)
+	if not flusher then
+		flusher = task.spawn(function()
+			while true do
+				task.wait(FLUSH_EVERY)
+				pcall(flush)
+			end
+		end)
+	end
+	if not errorWatch then
+		local ok, logService = pcall(game.GetService, game, "LogService")
+		if ok then
+			errorWatch = logService.MessageOut:Connect(function(message: string, kind: Enum.MessageType)
+				if kind ~= Enum.MessageType.MessageError and kind ~= Enum.MessageType.MessageWarning then
+					return
+				end
+				local lower = string.lower(message)
+				if string.find(lower, "anime crossover", 1, true) or string.find(lower, "animecrossover", 1, true) then
+					debugLog.log("error", message)
+				end
+			end)
+		end
+	end
+end
+
+-- one line: time, kind, stage / wave / coins, text. a kind's text identical to its last line is not repeated
+function debugLog.log(kind: string, text: string)
+	if lastByKind[kind] == text then
+		return
+	end
+	lastByKind[kind] = text
+	table.insert(
+		buffer,
+		string.format("%s [%s] %s | %s", os.date("%H:%M:%S"), kind, where(), (string.gsub(text, "\n", " / ")))
+	)
+end
+
+function debugLog.text(): string
+	pcall(flush)
+	return (store and path and store.read(path)) or table.concat(buffer, "\n")
+end
+
+function debugLog.clear()
+	table.clear(buffer)
+	table.clear(lastByKind)
+	if store and path then
+		store.write(path, "")
+	end
+end
+
+function debugLog.stop()
+	pcall(flush)
+	if flusher and coroutine.status(flusher) ~= "dead" then
+		pcall(task.cancel, flusher)
+	end
+	flusher = nil
+	if errorWatch then
+		errorWatch:Disconnect()
+		errorWatch = nil
+	end
+end
+
+return debugLog
+end
+
 __bundleModules["games/animecrossover/rules"] = function()
 --!strict
 -- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
@@ -9652,6 +9822,8 @@ local player = __bundleRequire("games/animecrossover/macro/player")
 local recorder = __bundleRequire("games/animecrossover/macro/recorder")
 local world = __bundleRequire("games/animecrossover/world")
 
+local debugLog = __bundleRequire("games/animecrossover/debug")
+
 local await = sottoro.await
 local capability = sottoro.capability
 local services = sottoro.services
@@ -9814,6 +9986,7 @@ function panel.build(deps: Deps): Panel
 		saver = nil
 		saveRecording()
 		if recordingMacro then
+			debugLog.log("record", "stop: " .. recordingMacro.name .. ", " .. #recordingMacro.steps .. " steps")
 			recordLabel:SetText("Saved " .. recordingMacro.name .. ", " .. #recordingMacro.steps .. " steps")
 		end
 		refreshLists()
@@ -9858,6 +10031,7 @@ function panel.build(deps: Deps): Panel
 			end,
 		})
 		recording = live.record(rec)
+		debugLog.log("record", "start into " .. target)
 		recordingMacro = macro
 		lib:save(macro)
 		refreshLists()
@@ -9867,6 +10041,24 @@ function panel.build(deps: Deps): Panel
 		saver = task.spawn(function()
 			while recording do
 				if #macro.steps ~= count then
+					for at = count + 1, #macro.steps do
+						local step = macro.steps[at]
+						debugLog.log(
+							"record",
+							string.format(
+								"#%d %s%s tag %s wave %d +%.1fs%s",
+								at,
+								step.kind,
+								if step.kind == "place" and step.unit then " " .. tostring(macro.units[step.unit]) else "",
+								tostring(step.tag),
+								step.wave,
+								step.waveAt or 0,
+								(if step.queued then " queued" else "")
+									.. (if step.auto then " auto" else "")
+									.. (if step.value ~= nil then " " .. tostring(step.value) else "")
+							)
+						)
+					end
 					count = #macro.steps
 					saveRecording()
 					recordLabel:SetText("Recording " .. target .. ": " .. count .. " steps")
@@ -9983,6 +10175,7 @@ function panel.build(deps: Deps): Panel
 			return nil
 		end)
 		local header = name .. " (" .. tostring(why) .. ")" .. (if adopted > 0 then ", took over " .. adopted else "")
+		debugLog.log("play", "start " .. header .. ", " .. #macro.steps .. " steps, by " .. tostring(main.options.trigger.Value))
 		local function runOver(): boolean
 			return matchNow:result() ~= nil or matchNow:runId() ~= runId
 		end
@@ -9995,6 +10188,13 @@ function panel.build(deps: Deps): Panel
 		end
 		while not off() and not runner:finished() and not runOver() do
 			local event = runner:step()
+			if event.status == "did" then
+				debugLog.log("play", "did " .. runner:describe(event.index))
+			elseif event.status == "skipped" then
+				debugLog.log("skip", runner:describe(event.index) .. ": " .. tostring(event.reason))
+			elseif event.status == "waiting" then
+				debugLog.log("wait", runner:describe() .. ": " .. tostring(event.reason))
+			end
 			local stats = runner.stats
 			local counts =
 				string.format("placed %d, upgraded %d, skipped %d", stats.placed, stats.upgraded, stats.skipped)
@@ -10018,6 +10218,18 @@ function panel.build(deps: Deps): Panel
 			end
 		end
 		playingName = nil
+		debugLog.log(
+			"play",
+			string.format(
+				"end at step %d / %d: placed %d, upgraded %d, skipped %d, places refused %d",
+				runner.index,
+				#macro.steps,
+				runner.stats.placed,
+				runner.stats.upgraded,
+				runner.stats.skipped,
+				runner.stats.failedPlaces
+			)
+		)
 		if runner:finished() then
 			show(header .. "\nfinished, " .. runner.stats.done .. " steps")
 		elseif runOver() then
@@ -10075,45 +10287,81 @@ function panel.build(deps: Deps): Panel
 
 	-- stage macros ---------------------------------------------------------------------------------------------
 
-	local stageLabels: { string } = {}
+	-- pick a mode, then its stage, the way the Join list reads. keys are stage ids (the challenge rift per map)
+	local MODE_OF: { [string]: string } = {
+		Story = "Story",
+		Infinity = "Story",
+		Raid = "Raid",
+		ElementalCaverns = "Elemental Caverns",
+		ChallengeRift = "Challenge Rift",
+		DailyChallenge = "Daily / Weekly",
+		ChaosBoss = "Chaos Boss",
+		InfLB = "Infinity Leaderboard",
+		ForgottenMemory = "Forgotten Memory",
+		ArtifactRift = "Artifact Rift",
+	}
+	local MODE_ORDER = {
+		"Story",
+		"Raid",
+		"Elemental Caverns",
+		"Challenge Rift",
+		"Daily / Weekly",
+		"Chaos Boss",
+		"Infinity Leaderboard",
+		"Forgotten Memory",
+		"Artifact Rift",
+	}
+	local modeStages: { [string]: { string } } = {}
 	local stageIdOf: { [string]: string } = {}
 	local labelOf: { [string]: string } = {}
-	local function addStage(label: string, key: string)
+	local modeOfKey: { [string]: string } = {}
+	local function addStage(mode: string, label: string, key: string)
 		if labelOf[key] then
 			return
 		end
-		table.insert(stageLabels, label)
+		modeStages[mode] = modeStages[mode] or {}
+		table.insert(modeStages[mode], label)
 		stageIdOf[label] = key
 		labelOf[key] = label
+		modeOfKey[key] = mode
 	end
 	for _, stage in world.storyStages() do
 		addStage(
+			"Story",
 			string.format(
-				"%s %s: %s (%s)",
+				"%s %s: %s",
 				stage.worldName,
 				if stage.infinite then "Infinite" else tostring(stage.number),
-				stage.name,
-				stage.id
+				stage.name
 			),
 			stage.id
 		)
 	end
-	for _, stage in world.allStages() do
-		if stage.kind ~= "Story" and stage.kind ~= "Infinity" and stage.kind ~= "ChallengeRift" then
-			addStage(string.format("%s: %s (%s)", stage.kind, stage.name, stage.id), stage.id)
-		end
-	end
 	-- the rift always reports c01s01 but lands on a random map, so its macros are bound per map
 	for _, map in world.RIFT_MAPS do
-		addStage("Challenge Rift on " .. map, world.RIFT_STAGE .. "@" .. map)
+		addStage("Challenge Rift", "On " .. map, world.RIFT_STAGE .. "@" .. map)
+	end
+	for _, stage in world.allStages() do
+		local mode = MODE_OF[stage.kind]
+		if mode and stage.kind ~= "ChallengeRift" then
+			addStage(mode, stage.name .. " (" .. stage.id .. ")", stage.id)
+		end
+	end
+	local modes: { string } = {}
+	for _, mode in MODE_ORDER do
+		if modeStages[mode] then
+			table.insert(modes, mode)
+		end
 	end
 	local here = world.bindingKey()
+	local hereMode = here and modeOfKey[here] or modes[1]
 	local syncing = false
 
+	stages:dropdown("mode", { Text = "Mode", Values = modes, Default = hereMode, ignore = true })
 	stages:dropdown("stage", {
 		Text = "Stage",
-		Values = stageLabels,
-		Default = (here and labelOf[here]) or stageLabels[1],
+		Values = modeStages[hereMode or ""] or {},
+		Default = (here and labelOf[here]) or (modeStages[hereMode or ""] or {})[1],
 		ignore = true,
 	})
 	stages:dropdown("macro", {
@@ -10162,6 +10410,14 @@ function panel.build(deps: Deps): Panel
 		return if type(value) == "string" and value ~= NONE and value ~= "" then value else nil
 	end
 
+	stages.options.mode:OnChanged(function()
+		local list = modeStages[stages.options.mode.Value or ""] or {}
+		stages.options.stage:SetValues(list)
+		if not table.find(list, stages.options.stage.Value) then
+			stages.options.stage:SetValue(list[1])
+		end
+		showBindings()
+	end)
 	stages.options.stage:OnChanged(showBindings)
 	stages.options.macro:OnChanged(function()
 		local stageId = pickedStage()
@@ -10437,6 +10693,8 @@ type Recorder = {
 	place: (self: Recorder, unitId: string, model: any, pos: { number }, cost: number?, queued: boolean?) -> number,
 	-- an ultimate used by hand
 	ability: (self: Recorder, model: any, name: string) -> (),
+	-- the game's auto ultimate switch on one ultimate
+	autoAbility: (self: Recorder, model: any, name: string, on: boolean) -> (),
 	upgrade: (self: Recorder, model: any, path: number, cost: number?, auto: boolean?) -> (),
 	-- the game's auto upgrade switched on a unit: the path, or 0 for off
 	autoUpgrade: (self: Recorder, model: any, path: number) -> (),
@@ -10497,19 +10755,26 @@ function Recorder.place(self: Impl, unitId: string, model: any, pos: { number },
 	return tag
 end
 
-function Recorder.ability(self: Impl, model: any, name: string)
-	local tag = tagged(self, model)
-	if tag then
-		push(self, { kind = "ability", tag = tag, ability = name })
-	end
-end
-
 local function tagged(self: Impl, model: any): number?
 	local tag = self._tags[model]
 	if not tag then
 		self.untracked += 1
 	end
 	return tag
+end
+
+function Recorder.autoAbility(self: Impl, model: any, name: string, on: boolean)
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "autoability", tag = tag, ability = name, value = on })
+	end
+end
+
+function Recorder.ability(self: Impl, model: any, name: string)
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "ability", tag = tag, ability = name })
+	end
 end
 
 function Recorder.upgrade(self: Impl, model: any, path: number, cost: number?, auto: boolean?)
@@ -10570,7 +10835,7 @@ local format = {}
 format.NAME = "sottoro-acd-macro"
 format.VERSION = 1
 
-type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait" | "autoupgrade" | "ability"
+type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait" | "autoupgrade" | "ability" | "autoability"
 
 type Step = {
 	kind: Kind,
@@ -10627,10 +10892,11 @@ local KINDS: { [string]: boolean } = {
 	wait = true,
 	autoupgrade = true,
 	ability = true,
+	autoability = true,
 }
 
 -- kinds that act on a placed unit
-local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true, ability = true }
+local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true, ability = true, autoability = true }
 
 local MAX_STEPS = 5000
 
@@ -10708,7 +10974,7 @@ local function checkStep(step: any, index: number, unitCount: number, placed: { 
 		if step.kind == "autoupgrade" and step.value ~= 0 and step.value ~= 1 and step.value ~= 2 then
 			return where .. ": autoupgrade has no path (0, 1 or 2)"
 		end
-		if step.kind == "ability" and type(step.ability) ~= "string" then
+		if (step.kind == "ability" or step.kind == "autoability") and type(step.ability) ~= "string" then
 			return where .. ": ability has no ultimate name"
 		end
 		if not isNumber(step.tag) or not placed[step.tag] then
@@ -10944,6 +11210,8 @@ type World = {
 	autoUpgrade: (model: any, path: number) -> boolean,
 	-- the next upgrade index on a path (starts at 1), for an auto upgrade off that must wait for the game
 	upgradeLevel: ((model: any, path: number) -> number)?,
+	-- sets the game's auto ultimate switch on one ultimate; false while the ultimate is not there yet
+	autoAbility: ((model: any, name: string, on: boolean) -> boolean)?,
 	-- uses the unit's ultimate by name; false while it is not ready
 	ability: ((model: any, name: string) -> boolean)?,
 	-- true while a placed unit is still queued (placed without the coins)
@@ -11382,6 +11650,13 @@ function Player.step(self: Impl): Event
 		placeAhead(self)
 		return wait(self, "waiting for the queued unit to land", false)
 	end
+	if kind == "autoability" then
+		if world.autoAbility and world.autoAbility(model, step.ability :: string, step.value == true) then
+			return advance(self, "did")
+		end
+		-- an ultimate an upgrade unlocks is not there until that upgrade lands
+		return wait(self, "ultimate " .. tostring(step.ability) .. " not unlocked yet", true)
+	end
 	if kind == "ability" then
 		if world.ability and world.ability(model, step.ability :: string) then
 			return advance(self, "did")
@@ -11533,6 +11808,17 @@ function live.world(currentMatch: match.Match): player.World
 		end,
 		upgradeLevel = function(model: any, path: number): number
 			return world.upgradeLevel(model, path)
+		end,
+		autoAbility = function(model: any, name: string, on: boolean): boolean
+			for _, ultimate in world.ultimates(model) do
+				if ultimate.name == name then
+					if ultimate.auto == on then
+						return true
+					end
+					return world.setAutoUltimate(model, ultimate, on)
+				end
+			end
+			return false
 		end,
 		queued = function(model: any): boolean
 			return world.isQueued(model)
@@ -11949,6 +12235,27 @@ function live.record(rec: recorder.Recorder): Watch
 		end
 	end)
 
+	-- the unit panel's auto ultimate button (UnitGameplayActions:1288 auto_use_ultimate(model, ultimateObject)) flips
+	-- AutoUlt.<UserId>; what it ended up as is read back a moment later
+	swap(actions, "auto_use_ultimate", function(original: any)
+		return function(model: any, ultimate: any, ...: any)
+			local results = table.pack(original(model, ultimate, ...))
+			if typeof(model) == "Instance" and typeof(ultimate) == "Instance" then
+				task.spawn(function()
+					local folder = ultimate:FindFirstChild("AutoUlt")
+					local mine = folder and folder:FindFirstChild(tostring(world.localPlayer().UserId))
+					local before = mine and (mine :: any).Value
+					sottoro.await.when(function()
+						return mine ~= nil and (mine :: any).Value ~= before
+					end, 1.5)
+					local on = if mine then (mine :: any).Value == true else before ~= true
+					rec:autoAbility(model, ultimate.Name, on)
+				end)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
 	swap(actions, "use_ultimate", function(original: any)
 		return function(model: any, ultimate: any, ...: any)
 			local results = table.pack(original(model, ultimate, ...))
@@ -12286,6 +12593,7 @@ __bundleModules["games/animecrossover/lobby/joiner"] = function()
 local sottoro = __bundleRequire("sottoro")
 local rules = __bundleRequire("games/animecrossover/rules")
 local world = __bundleRequire("games/animecrossover/world")
+local debugLog = __bundleRequire("games/animecrossover/debug")
 
 local await = sottoro.await
 
@@ -12379,6 +12687,16 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 		Tooltip = "Story progression: the highest to clear. Other modes: the one to play, or the nearest they have",
 	})
 	local statusLabel = status:label(if inLobby then "Idle" else "In a match", true)
+	do
+		-- every status line also goes to the debug log
+		local inner = statusLabel
+		statusLabel = {
+			SetText = function(_self: any, text: string)
+				debugLog.log("join", text)
+				inner:SetText(text)
+			end,
+		} :: any
+	end
 
 	-- the difficulty a mode plays: the pick when the mode has it, else the hardest it has below the pick
 	local function difficultyFor(available: { string }): string
@@ -12618,6 +12936,7 @@ local sottoro = __bundleRequire("sottoro")
 local match = __bundleRequire("games/animecrossover/match")
 local rules = __bundleRequire("games/animecrossover/rules")
 local world = __bundleRequire("games/animecrossover/world")
+local debugLog = __bundleRequire("games/animecrossover/debug")
 
 local await = sottoro.await
 
@@ -12680,6 +12999,7 @@ function automation.build(boxes: { start: any }, deps: Deps): { destroy: () -> (
 		if not choice then
 			return
 		end
+		debugLog.log("run", (if result.won then "won" else "lost") .. ", sending " .. tostring(choice))
 		deps.jobs:run(END_JOB, function()
 			local matchNow = currentMatch :: match.Match
 			local runId = matchNow:runId()
@@ -12792,6 +13112,7 @@ local sottoro = __bundleRequire("sottoro")
 local match = __bundleRequire("games/animecrossover/match")
 local plan = __bundleRequire("games/animecrossover/autoplay/plan")
 local world = __bundleRequire("games/animecrossover/world")
+local debugLog = __bundleRequire("games/animecrossover/debug")
 
 local services = sottoro.services
 
@@ -12887,6 +13208,16 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		Tooltip = "Draws the point (white), the spread (blue) and the next unit's spot (green) on the map",
 	})
 	local statusLabel = status:label(if currentMatch then "Off" else "Works inside a match", true)
+	do
+		-- every status line also goes to the debug log
+		local inner = statusLabel
+		statusLabel = {
+			SetText = function(_self: any, text: string)
+				debugLog.log("autoplay", text)
+				inner:SetText(text)
+			end,
+		} :: any
+	end
 
 	local slotBoxes: { any } = {}
 	for index, slot in SLOTS do
