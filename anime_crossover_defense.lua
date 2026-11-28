@@ -13158,6 +13158,10 @@ local MIN_WINDOW_STEP = 0.02
 -- a coverage spot or learned spot counts as inside the spread with this much slack (path fraction)
 local WINDOW_SLACK = 0.02
 local PREVIEW_EVERY = 1.5
+-- how often the preview looks for a moved slider
+local PREVIEW_TICK = 0.1
+-- seconds a slider must rest before the next unit's spot is searched and drawn
+local SPOT_SETTLE = 0.3
 local PREVIEW_FOLDER = "AnimeCrossoverAutoplayPreview"
 -- a unit refused this many times rests for REST seconds so the units behind it get their turn
 local REFUSALS_BEFORE_REST = 6
@@ -13778,8 +13782,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 
 	local WHITE, BLUE, GREEN = Color3.fromRGB(255, 255, 255), Color3.fromRGB(80, 160, 255), Color3.fromRGB(90, 230, 120)
 
-	local function drawPreview(paths: { { plan.Sample } })
-		clearPreview()
+	local function drawPreview(paths: { { plan.Sample } }, withSpot: boolean)
 		local folder = Instance.new("Folder")
 		folder.Name = PREVIEW_FOLDER
 		local centre, spread = placementOf(nil)
@@ -13792,8 +13795,9 @@ function engine.build(deps: Deps): { destroy: () -> () }
 			local at = plan.at(samples, centre).pos
 			marker(folder, Vector3.new(at[1], at[2] + 1, at[3]), 1.6, WHITE, 0.1)
 		end
-		-- the spot the next placement would take: the first slot, by priority, still short of its count
-		local slots = world.slots()
+		-- the spot the next placement would take: the first slot, by priority, still short of its count. it costs
+		-- a spot search, so it waits until a slider stops moving
+		local slots = if withSpot then world.slots() else {}
 		table.sort(slots, function(a, b)
 			local ca, cb = config(a.key), config(b.key)
 			return (if ca then ca.options.priority.Value else 99) < (if cb then cb.options.priority.Value else 99)
@@ -13816,8 +13820,13 @@ function engine.build(deps: Deps): { destroy: () -> () }
 				end
 			end
 		end
+		-- the new markers go up before the old come down, so dragging a slider does not flicker
 		folder.Parent = workspace
+		local old = previewFolder
 		previewFolder = folder
+		if old then
+			old:Destroy()
+		end
 	end
 
 	local previewLoop: thread? = nil
@@ -13825,6 +13834,10 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		previewLoop = task.spawn(function()
 			local paths: { { plan.Sample } } = {}
 			local runId = -1
+			local drawnFor = ""
+			local drawnAt = -math.huge
+			local movedAt = -math.huge
+			local spotDrawn = false
 			while true do
 				local matchNow = currentMatch :: match.Match
 				if matchNow:runId() ~= runId then
@@ -13835,11 +13848,31 @@ function engine.build(deps: Deps): { destroy: () -> () }
 					if #paths == 0 then
 						paths = pathsNow()
 					end
-					pcall(drawPreview, paths)
+					-- live while a slider moves: a new point, spread or distance redraws at once; otherwise every
+					-- PREVIEW_EVERY seconds for units placed in the meantime
+					local settings = table.concat({
+						main.options.point.Value,
+						main.options.spread.Value,
+						main.options.distance.Value,
+					}, ":")
+					local now = os.clock()
+					if settings ~= drawnFor then
+						-- moving: the point and spread follow the slider straight away
+						drawnFor = settings
+						drawnAt = now
+						movedAt = now
+						spotDrawn = false
+						pcall(drawPreview, paths, false)
+					elseif (not spotDrawn and now - movedAt >= SPOT_SETTLE) or now - drawnAt >= PREVIEW_EVERY then
+						drawnAt = now
+						spotDrawn = true
+						pcall(drawPreview, paths, true)
+					end
 				else
 					clearPreview()
+					drawnFor = ""
 				end
-				task.wait(PREVIEW_EVERY)
+				task.wait(PREVIEW_TICK)
 			end
 		end)
 	end
