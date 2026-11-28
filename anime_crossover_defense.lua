@@ -7149,8 +7149,11 @@ type Slot = {
 	key: string,
 	unitId: string,
 	modelId: string,
+	-- placements still allowed: UnitsSlotModifiers.<slot>.Placements counts DOWN as units go out (4/0 at the start,
+	-- 1 left with 3 placed live on 2026-11-28); cap is placed + placements
 	placements: number,
 	placed: number,
+	cap: number,
 	placeCostModifier: number,
 	upgradeCostModifier: number,
 }
@@ -7172,6 +7175,7 @@ function world.slots(): { Slot }
 				modelId = tostring(valueOf(slot, "UnitModelID") or unitId),
 				placements = tonumber(valueOf(slot, "Placements")) or 0,
 				placed = tonumber(slot:GetAttribute("PlacedUnits")) or 0,
+				cap = (tonumber(valueOf(slot, "Placements")) or 0) + (tonumber(slot:GetAttribute("PlacedUnits")) or 0),
 				placeCostModifier = tonumber(valueOf(slot, "PlaceCostModifier")) or 1,
 				upgradeCostModifier = tonumber(valueOf(slot, "UpgradeCostModifier")) or 1,
 			})
@@ -11395,7 +11399,8 @@ function live.world(currentMatch: match.Match): player.World
 		end,
 		placeBlocked = function(slot: any): boolean
 			local fresh = world.slotFor(slot.unitId)
-			return fresh ~= nil and fresh.placements > 0 and fresh.placed >= fresh.placements
+			-- Placements counts down as units go out: none left means the unit is at its cap
+			return fresh ~= nil and fresh.cap > 0 and fresh.placements <= 0
 		end,
 		place = function(slot: any, pos: { number }): (any, string?)
 			local fresh = world.slotFor(slot.unitId) or slot
@@ -11436,6 +11441,9 @@ function live.record(rec: recorder.Recorder): Watch
 	local connections: { RBXScriptConnection } = {}
 	local perModel: { [Instance]: { RBXScriptConnection } } = {}
 	local known: { [Instance]: boolean } = {}
+	-- queued (Phantom) models already waiting to turn real
+	local pending: { [Instance]: boolean } = {}
+	local scanning = true
 
 	local function drop(model: Instance)
 		for _, connection in perModel[model] or {} do
@@ -11521,14 +11529,23 @@ function live.record(rec: recorder.Recorder): Watch
 		end
 		if model:GetAttribute("Phantom") == true then
 			-- queued until affordable: recorded once the server makes it real
+			if pending[model] then
+				return
+			end
+			pending[model] = true
 			local waiting: RBXScriptConnection
 			waiting = model:GetAttributeChangedSignal("Phantom"):Connect(function()
 				if model:GetAttribute("Phantom") ~= true then
 					waiting:Disconnect()
+					pending[model] = nil
 					consider(model)
 				end
 			end)
 			table.insert(connections, waiting)
+			return
+		end
+		-- its unit id and spot replicate a moment after the model: the scan comes back for it until they have
+		if type(world.unitValue(model, "UnitID")) ~= "string" or typeof(world.unitValue(model, "HMRPOrigin")) ~= "Vector3" then
 			return
 		end
 		known[model] = true
@@ -11560,8 +11577,23 @@ function live.record(rec: recorder.Recorder): Watch
 		)
 	end
 
+	---@note: a queued (Phantom) placement was never recorded: the ghost is not ours yet when it appears, and turning
+	---real adds nothing new under workspace.Units, so the DescendantAdded watch never saw it. a scan of our units
+	---twice a second records any unit that is real and untracked, however the game made it
+	task.spawn(function()
+		while scanning do
+			for _, model in world.myUnits() do
+				if not known[model] then
+					consider(model)
+				end
+			end
+			task.wait(0.5)
+		end
+	end)
+
 	return {
 		stop = function()
+			scanning = false
 			for _, connection in connections do
 				connection:Disconnect()
 			end
@@ -12817,9 +12849,10 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		for _, slot in slots do
 			local settings = config(slot.key)
 			if settings and settings.toggles.on.Value and wave >= settings.options.placeWave.Value then
+				-- the game's cap is what is placed plus what Placements still allows
 				local cap = settings.options.count.Value
-				if slot.placements > 0 then
-					cap = math.min(cap, slot.placements)
+				if slot.cap > 0 then
+					cap = math.min(cap, slot.cap)
 				end
 				local resting = (restingUntil[slot.key] or 0) > os.clock()
 				if (counts[slot.key] or 0) < cap and not resting then
@@ -13021,9 +13054,10 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		for _, slot in slots do
 			local settings = config(slot.key)
 			if settings and settings.toggles.on.Value then
+				-- the game's cap is what is placed plus what Placements still allows
 				local cap = settings.options.count.Value
-				if slot.placements > 0 then
-					cap = math.min(cap, slot.placements)
+				if slot.cap > 0 then
+					cap = math.min(cap, slot.cap)
 				end
 				if (counts[slot.key] or 0) < cap then
 					local ground = findSpot(slot, settings, paths)
