@@ -7384,6 +7384,35 @@ function world.myUnits(): { Model }
 	return out
 end
 
+-- a queued unit (placed without the coins) waits in workspace.PhantomUnits with the Phantom attribute; when the coins
+-- come the SAME model moves to workspace.Units and Phantom turns false (checked live 2026-11-28 on w01s01)
+function world.isQueued(model: Instance): boolean
+	return model:GetAttribute("Phantom") == true
+end
+
+-- our models in both folders, queued ones included
+function world.myUnitsAndQueued(): { Model }
+	local out = world.myUnits()
+	local folder = workspace:FindFirstChild("PhantomUnits")
+	if folder then
+		for _, holder in folder:GetChildren() do
+			for _, model in holder:GetChildren() do
+				if model:IsA("Model") and model:FindFirstChild("Values") and world.isMine(model) then
+					table.insert(out, model)
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- ReplicatedStorage.ModuleScripts.UnitGameplayActions: every unit button (the unit panel and the hotkeys, through
+-- PlayerGameplayActions) calls its fields at call time, and placing goes through the global attempt_to_place_unit
+-- in its environment. the macro recorder wraps those
+function world.unitActions(): any?
+	return module("UnitGameplayActions", { "ModuleScripts", "UnitGameplayActions" })
+end
+
 function world.unitValue(model: Instance, name: string): any
 	return valueOf(model:FindFirstChild("Values"), name)
 end
@@ -7481,16 +7510,12 @@ function world.upgrade(model: Instance, path: number): (boolean, string?)
 	if not ok then
 		return false, tostring(accepted)
 	end
-	if world.upgradeLevel(model, path) > before then
+	-- the server's yes is the answer: waiting for the counter to replicate made a slow one look refused, and the
+	-- step then bought the upgrade a second time
+	if accepted == true or world.upgradeLevel(model, path) > before then
 		return true, nil
 	end
-	local rose = sottoro.await.when(function()
-		return world.upgradeLevel(model, path) > before
-	end, 1)
-	if rose then
-		return true, nil
-	end
-	return false, tostring(message or (if accepted then "no change" else "refused"))
+	return false, tostring(message or "refused")
 end
 
 -- UnitGameplayActions:1592 SellUnit:FireServer(model); 25% back (GameRules.SellBackPercentage)
@@ -7536,6 +7561,9 @@ end
 
 type Ultimate = { object: Instance, name: string, ready: boolean, auto: boolean, menu: boolean }
 
+-- unit id -> its AbilityModule table (false when it has none); requiring it every tick spawned a thread per unit
+local abilityCache: { [string]: any } = {}
+
 function world.ultimates(model: Instance): { Ultimate }
 	local out: { Ultimate } = {}
 	local holder = model:FindFirstChild("Ultimates")
@@ -7546,11 +7574,17 @@ function world.ultimates(model: Instance): { Ultimate }
 	local unitId = world.unitValue(model, "UnitID")
 	local units = ReplicatedStorage:FindFirstChild("Units")
 	local unitFolder = units and type(unitId) == "string" and units:FindFirstChild(unitId)
-	local abilityNode = unitFolder and unitFolder:FindFirstChild("AbilityModule")
-	local abilities: any = nil
-	if abilityNode then
-		local ok, result = guard.callNow(require, abilityNode)
-		abilities = if ok then result else nil
+	local abilities: any = type(unitId) == "string" and abilityCache[unitId]
+	if abilities == nil then
+		local abilityNode = unitFolder and unitFolder:FindFirstChild("AbilityModule")
+		abilities = false
+		if abilityNode then
+			local ok, result = guard.callNow(require, abilityNode)
+			abilities = if ok and type(result) == "table" then result else false
+		end
+		if type(unitId) == "string" then
+			abilityCache[unitId] = abilities
+		end
 	end
 	local userId = tostring(world.localPlayer().UserId)
 	for _, pointer in objects:GetChildren() do
@@ -7906,6 +7940,34 @@ local capabilities = {
 sottoro.capability = {
 	get = function(): any
 		return capabilities
+	end,
+}
+
+-- patch ---------------------------------------------------------------------------------------------------------
+
+-- replaces one field on a game-owned table and puts it back (sottoro helpers/patch): a function looked up at call
+-- time is redirected with no hookfunction, so a detector finds no executor hook
+sottoro.patch = {
+	field = function(owner: { [any]: any }, key: any, make: (original: any) -> any): any
+		local original = owner[key]
+		if original == nil then
+			error("patch: " .. tostring(key) .. " is not set on the target", 2)
+		end
+		local replacement = make(original)
+		owner[key] = replacement
+		local removed = false
+		return {
+			original = original,
+			destroy = function()
+				if removed then
+					return
+				end
+				removed = true
+				if rawequal(owner[key], replacement) then
+					owner[key] = original
+				end
+			end,
+		}
 	end,
 }
 
@@ -9740,12 +9802,13 @@ end
 
 __bundleModules["games/animecrossover/macro/panel"] = function()
 --!strict
--- the Macro tab: record, play, manage and share macros, and bind them to stages (the Anime Adventures panel,
--- cut down to what this game has). the decisions live in player.luau / recorder.luau / library.luau; this file
--- wires them to the toggles and the live game
+-- the Macro tab, cut down to what gets used: pick or create a macro, Record, Play, how steps are timed, which macro
+-- each stage plays (and a default), a small step editor and sharing. the decisions live in player.luau /
+-- recorder.luau / library.luau, the game hooks in live.luau
 --
--- playback picks its macro when a run starts: the one bound to this stage, then the default, then whatever is
--- selected. so story progression that moves stage to stage plays the right macro on each without the menu
+-- Record records INTO the selected macro (an empty one made by typing a name and pressing Enter, or one to redo; the
+-- old steps are copied to macros_backup first). playback picks the macro bound to this stage, then the default,
+-- then the selected one, so a farm that moves stage to stage plays the right macro on each
 
 local sottoro = __bundleRequire("sottoro")
 local format = __bundleRequire("games/animecrossover/macro/format")
@@ -9776,14 +9839,19 @@ type Panel = {
 }
 
 local PLAY_JOB = "animecrossover/macro/play"
+local NONE = "None"
 
 local TRIGGERS: { [string]: player.Trigger } = {
+	["Wave + seconds"] = "wavetime",
 	["Wave"] = "wave",
-	["Wave + seconds into it"] = "wavetime",
 	["Money only"] = "money",
-	["Time since start"] = "time",
 }
-local TRIGGER_NAMES = { "Wave", "Wave + seconds into it", "Money only", "Time since start" }
+local TRIGGER_NAMES = { "Wave + seconds", "Wave", "Money only" }
+
+-- fixed playback settings that used to be toggles: re-place gone units, skip units not equipped, play sells,
+-- targeting and the game's auto upgrade, skip a stuck step after 90 s
+local STEP_DELAY = 0.15
+local STEP_TIMEOUT = 90
 
 local function json(): format.Json
 	local http = services.get("HttpService")
@@ -9800,46 +9868,38 @@ end
 function panel.build(deps: Deps): Panel
 	local ui = deps.ui
 	local store = sottoro.files.detect()
-	local lib: library.Library? = if store then library.new(deps.folder, store :: any, json()) else nil
+	local codec = json()
+	local lib: library.Library? = if store then library.new(deps.folder, store :: any, codec) else nil
 	local currentMatch = deps.match
 
-	local manage = ui:groupbox("Macro", "left", "Macros", "folder")
-	local record = ui:groupbox("Macro", "left", "Record", "circle-dot")
-	local play = ui:groupbox("Macro", "right", "Playback", "play")
+	local main = ui:groupbox("Macro", "left", "Macro", "clapperboard")
 	local stages = ui:groupbox("Macro", "right", "Stage macros", "map")
+	local edit = ui:groupbox("Macro", "right", "Edit", "pencil")
 	local share = ui:groupbox("Macro", "left", "Share", "share-2")
 
 	local function names(): { string }
 		return if lib then lib:names() else {}
 	end
 
-	-- manage --------------------------------------------------------------------------------------------------
+	-- the macro ------------------------------------------------------------------------------------------------
 
 	if not lib then
-		manage:label("This executor cannot save files, so macros cannot be kept.", true)
+		main:label("This executor cannot save files, so macros cannot be kept.", true)
 	end
-	manage:dropdown("selected", {
-		Text = "Macro",
-		Values = names(),
-		AllowNull = true,
-		Tooltip = "Played when no stage or default binding applies",
-	})
-	local summaryLabel = manage:label("No macro selected", true)
+	main:dropdown("selected", { Text = "Macro", Values = names(), AllowNull = true, keepPicks = true })
+	local summaryLabel = main:label("No macro selected", true)
 
 	local function selected(): string?
-		local value = manage.options.selected.Value
+		local value = main.options.selected.Value
 		return if type(value) == "string" and value ~= "" then value else nil
 	end
 
-	local function unitName(id: string): string
-		local info = world.unitInfo()
-		local unit = info and info[id]
-		return if type(unit) == "table" and type(unit.Name) == "string" then unit.Name else id
-	end
+	local refreshLists: () -> ()
 
-	local function describe(name: string?)
+	local function describe()
+		local name = selected()
 		if not name or not lib then
-			summaryLabel:SetText("No macro selected")
+			summaryLabel:SetText("No macro selected. Type a name below and press Enter to make one")
 			return
 		end
 		local macro, problem = lib:load(name)
@@ -9850,83 +9910,61 @@ function panel.build(deps: Deps): Panel
 		local summary = format.summary(macro)
 		local units = {}
 		for id, count in summary.places do
-			local label = unitName(id)
-			table.insert(units, if count > 1 then label .. " x" .. count else label)
+			table.insert(units, world.unitName(id) .. (if count > 1 then " x" .. count else ""))
 		end
 		table.sort(units)
 		summaryLabel:SetText(
-			string.format(
-				"%d steps, %d upgrades, to wave %d%s\nUnits: %s",
-				summary.steps,
-				summary.upgrades,
-				summary.lastWave,
-				if macro.map then "\nRecorded on " .. macro.map else "",
-				if #units > 0 then table.concat(units, ", ") else "none"
-			)
+			if summary.steps == 0
+				then "Empty. Turn on Record in a match and play the stage"
+				else string.format(
+					"%d steps, %d upgrades, to wave %d\nUnits: %s",
+					summary.steps,
+					summary.upgrades,
+					summary.lastWave,
+					if #units > 0 then table.concat(units, ", ") else "none"
+				)
 		)
 	end
 
-	local refreshLists: () -> ()
-
-	manage.options.selected:OnChanged(function()
-		describe(selected())
-	end)
-	manage:input("newName", {
-		Text = "Name",
+	main:input("newName", {
+		Text = "New macro",
 		Default = "",
-		Placeholder = "for a new recording or a rename",
-		Finished = false,
+		Placeholder = "type a name, press Enter",
+		Finished = true,
+		ignore = true,
+		Callback = function(text: string)
+			if not lib or text == "" then
+				return
+			end
+			local name = library.cleanName(text)
+			if lib:exists(name) then
+				deps.notify("Macro", name .. " already exists; selected it")
+			else
+				local macro = format.new(name, world.stageId())
+				macro.createdAt = os.time()
+				local ok, problem = lib:save(macro)
+				if not ok then
+					deps.notify("Macro", tostring(problem))
+					return
+				end
+				deps.notify("Macro", "Made " .. name .. ". Turn on Record to fill it")
+			end
+			main.options.newName:SetValue("")
+			refreshLists()
+			main.options.selected:SetValue(name)
+		end,
 	})
-	manage:button("Rename selected", function()
-		local from, to = selected(), manage.options.newName.Value
-		if not lib or not from or to == "" then
-			deps.notify("Macro", "Pick a macro and type the new name first")
-			return
-		end
-		local ok, problem = lib:rename(from, to)
-		deps.notify("Macro", if ok then "Renamed to " .. library.cleanName(to) else tostring(problem))
-		refreshLists()
-	end)
-	manage:button("Delete selected", function()
-		local name = selected()
-		if not lib or not name then
-			return
-		end
-		lib:delete(name)
-		deps.notify("Macro", "Deleted " .. name)
-		refreshLists()
-	end, "Removes the file and every stage binding to it (double click)", true)
-	manage:button("Refresh list", function()
-		refreshLists()
-	end)
 
-	-- record --------------------------------------------------------------------------------------------------
+	-- record ---------------------------------------------------------------------------------------------------
 
-	record:toggle("targets", { Text = "Record targeting", Default = true })
-	record:toggle("append", {
-		Text = "Add to the selected macro",
-		Default = false,
-		Tooltip = "Keeps recording on top of the selected macro instead of starting a new one",
-	})
-	record:label(
-		"Turn Record on before wave 1 and play the stage yourself: every placement, upgrade, sell and "
-			.. "targeting change is kept and saved as you go.",
-		true
-	)
-	local recordLabel = record:label("Not recording", true)
 	local recording: live.Watch? = nil
-	local recordingRec: recorder.Recorder? = nil
 	local recordingMacro: format.Macro? = nil
-	local lastSavedCount = -1
 	local saver: thread? = nil
+	local recordLabel: any
 
-	local function saveRecording(quiet: boolean)
-		if not lib or not recordingMacro then
-			return
-		end
-		local ok, problem = lib:save(recordingMacro)
-		if not ok and not quiet then
-			deps.notify("Macro", "Could not save: " .. tostring(problem))
+	local function saveRecording()
+		if lib and recordingMacro then
+			lib:save(recordingMacro)
 		end
 	end
 
@@ -9941,21 +9979,9 @@ function panel.build(deps: Deps): Panel
 			pcall(task.cancel, saver)
 		end
 		saver = nil
-		saveRecording(false)
+		saveRecording()
 		if recordingMacro then
-			local untracked = if recordingRec then recordingRec.untracked else 0
-			recordLabel:SetText(
-				"Saved "
-					.. recordingMacro.name
-					.. ", "
-					.. #recordingMacro.steps
-					.. " steps"
-					.. (
-						if untracked > 0
-							then "\n" .. untracked .. " actions were on units placed before recording"
-							else ""
-					)
-			)
+			recordLabel:SetText("Saved " .. recordingMacro.name .. ", " .. #recordingMacro.steps .. " steps")
 		end
 		refreshLists()
 	end
@@ -9969,28 +9995,18 @@ function panel.build(deps: Deps): Panel
 			deps.notify("Macro", "This executor cannot save files")
 			return false
 		end
-		local stageId = world.stageId()
-		local macro: format.Macro
-		if record.toggles.append.Value and selected() then
-			local loaded, problem = lib:load(selected() :: string)
-			if not loaded then
-				deps.notify("Macro", tostring(problem))
-				return false
-			end
-			macro = loaded
-		else
-			local name = manage.options.newName.Value
-			if name == "" then
-				name = (stageId or "macro") .. " " .. os.date("%m-%d %H%M")
-			end
-			name = library.cleanName(name)
-			if lib:exists(name) then
-				deps.notify("Macro", name .. " exists. Pick another name, or turn on Add to the selected macro")
-				return false
-			end
-			macro = format.new(name, stageId)
-			macro.createdAt = os.time()
+		local name = selected()
+		if not name then
+			name = library.cleanName((world.stageId() or "macro") .. " " .. os.date("%m-%d %H%M"))
 		end
+		local target = name :: string
+		-- a macro being redone keeps its old steps in macros_backup
+		local old = store and store.read(deps.folder .. "/macros/" .. target .. ".json")
+		if old and store then
+			store.write(deps.folder .. "/macros_backup/" .. target .. ".json", old)
+		end
+		local macro = format.new(target, world.stageId())
+		macro.createdAt = os.time()
 		local matchNow = currentMatch :: match.Match
 		local rec = recorder.new(macro, {
 			wave = world.wave,
@@ -10000,21 +10016,20 @@ function panel.build(deps: Deps): Panel
 			waveElapsed = function()
 				return matchNow:waveElapsed()
 			end,
-		}, {
-			targets = record.toggles.targets.Value,
 		})
 		recording = live.record(rec)
-		recordingRec = rec
 		recordingMacro = macro
-		lastSavedCount = #macro.steps
-		recordLabel:SetText("Recording " .. macro.name .. ": " .. #macro.steps .. " steps")
-		-- saved whenever it grows: a crash or a teleport mid-run keeps everything up to it
+		lib:save(macro)
+		refreshLists()
+		main.options.selected:SetValue(target)
+		recordLabel:SetText("Recording " .. target .. ": 0 steps")
+		local count = 0
 		saver = task.spawn(function()
 			while recording do
-				if #macro.steps ~= lastSavedCount then
-					lastSavedCount = #macro.steps
-					saveRecording(true)
-					recordLabel:SetText("Recording " .. macro.name .. ": " .. #macro.steps .. " steps")
+				if #macro.steps ~= count then
+					count = #macro.steps
+					saveRecording()
+					recordLabel:SetText("Recording " .. target .. ": " .. count .. " steps")
 				end
 				task.wait(0.5)
 			end
@@ -10022,16 +10037,16 @@ function panel.build(deps: Deps): Panel
 		return true
 	end
 
-	record:toggle("recording", {
+	main:toggle("recording", {
 		Text = "Record",
 		Default = false,
 		ignore = true,
-		Tooltip = "Play normally; every placement, upgrade, sell and targeting change the game makes is kept",
+		Tooltip = "Records into the selected macro (a new one when none is). Turn on before wave 1 and play",
 		Callback = function(on: boolean)
 			if on then
 				if not recording and not startRecording() then
 					task.defer(function()
-						record.toggles.recording:SetValue(false)
+						main.toggles.recording:SetValue(false)
 					end)
 				end
 			else
@@ -10039,51 +10054,17 @@ function panel.build(deps: Deps): Panel
 			end
 		end,
 	})
+	recordLabel = main:label("", true)
 
-	-- playback ------------------------------------------------------------------------------------------------
+	-- play -----------------------------------------------------------------------------------------------------
 
-	play:dropdown("trigger", {
+	main:dropdown("trigger", {
 		Text = "Play steps by",
 		Values = TRIGGER_NAMES,
-		Default = "Wave",
-		Tooltip = "When each step may run. Money always gates places and upgrades",
+		Default = "Wave + seconds",
+		Tooltip = "Wave + seconds: each step at its wave, as far into it as recorded. Places never wait for coins",
 	})
-	play:slider("stepDelay", {
-		Text = "Delay between steps",
-		Default = 0.3,
-		Min = 0,
-		Max = 3,
-		Rounding = 1,
-		Suffix = "s",
-	})
-	play:slider("timeout", {
-		Text = "Skip a stuck step after",
-		Default = 90,
-		Min = 10,
-		Max = 600,
-		Rounding = 0,
-		Suffix = "s",
-		Tooltip = "A step waiting on anything but money is skipped after this long",
-	})
-	play:toggle("replaceDead", {
-		Text = "Place a unit again when it is gone",
-		Default = true,
-	})
-	play:toggle("skipMissing", {
-		Text = "Skip units that are not equipped",
-		Default = true,
-		Tooltip = "Off: playback stops when a macro unit is not in your team",
-	})
-	play:toggle("playSells", { Text = "Play sells", Default = true })
-	play:toggle("playTargets", { Text = "Play targeting", Default = true })
-	play:toggle("playAutoUpgrade", {
-		Text = "Play the game's auto upgrade",
-		Default = true,
-		Tooltip = "Turns the game's auto upgrade on and off where the recording did, and leaves those upgrades to "
-			.. "the game. Off: buys every recorded upgrade itself",
-	})
-	local playLabel = play:label("Idle", true)
-	local statsLabel = play:label("", true)
+	local playLabel = main:label("", true)
 
 	local playingName: string? = nil
 
@@ -10091,18 +10072,17 @@ function panel.build(deps: Deps): Panel
 		if not lib then
 			return nil, nil
 		end
-		-- this rift map, then the stage (a rift map with no macro of its own falls back to one bound to the whole
-		-- rift), then the default
 		local levels = lib:bindings().levels
+		-- this rift map, then the stage (a rift map with no macro of its own uses one bound to the whole rift)
 		for _, key in { world.bindingKey(), world.stageId() } do
 			local bound = key and levels[key]
 			if bound and lib:exists(bound) then
-				return bound, "stage " .. key
+				return bound, "stage"
 			end
 		end
-		local name, why = lib:pick(nil, nil)
-		if name then
-			return name, why
+		local default = lib:bindings().default
+		if default and lib:exists(default) then
+			return default, "default"
 		end
 		local chosen = selected()
 		if chosen and lib:exists(chosen) then
@@ -10112,20 +10092,15 @@ function panel.build(deps: Deps): Panel
 	end
 
 	local function off(): boolean
-		return not play.toggles.play.Value
+		return not main.toggles.play.Value
 	end
 
 	local function playOneRun()
-		if not currentMatch or not lib then
-			return
-		end
 		local matchNow = currentMatch :: match.Match
 		local runId = matchNow:runId()
 		local name, why = pickMacro()
 		if not name then
-			playLabel:SetText("No macro for this stage. Select one or bind one under Stage macros")
-			-- the saved selection can load after this toggle, and a macro can be picked mid run: keep looking
-			-- until the run ends
+			playLabel:SetText("No macro for this stage: bind one, set a default or select one")
 			await.when(function()
 				name, why = pickMacro()
 				return name ~= nil or matchNow:result() ~= nil or matchNow:runId() ~= runId
@@ -10134,28 +10109,25 @@ function panel.build(deps: Deps): Panel
 				return
 			end
 		end
-		local macro, problem = (lib :: library.Library):load(name)
+		local macro, problem = (lib :: library.Library):load(name :: string)
 		if not macro then
 			playLabel:SetText(tostring(problem))
 			return
 		end
 		playingName = name
 		local runner = player.new(macro, live.world(matchNow), {
-			trigger = TRIGGERS[play.options.trigger.Value] or "wave",
-			skipMissing = play.toggles.skipMissing.Value,
-			replaceDead = play.toggles.replaceDead.Value,
+			trigger = TRIGGERS[main.options.trigger.Value] or "wavetime",
+			skipMissing = true,
+			replaceDead = true,
 			playSkips = false,
-			playSells = play.toggles.playSells.Value,
-			playTargets = play.toggles.playTargets.Value,
-			playAutoUpgrade = play.toggles.playAutoUpgrade.Value,
-			stepTimeout = play.options.timeout.Value,
+			stepTimeout = STEP_TIMEOUT,
 		})
-		-- a playback started mid run (a reload, or Play turned on late) takes over the units already standing on
-		-- its spots instead of placing them a second time
+		-- a playback started mid run (a reload, or Play turned on late) takes over the units already standing on its
+		-- spots instead of placing them a second time
 		local claimed: { [Instance]: boolean } = {}
 		local adopted = runner:adopt(function(unitId: string, pos: { number }): any?
 			local spot = Vector3.new(pos[1], pos[2], pos[3])
-			for _, model in world.myUnits() do
+			for _, model in world.myUnitsAndQueued() do
 				local origin = world.unitValue(model, "HMRPOrigin")
 				if
 					not claimed[model]
@@ -10170,49 +10142,52 @@ function panel.build(deps: Deps): Panel
 			end
 			return nil
 		end)
-		local header = name .. " (" .. tostring(why) .. ")" .. (if adopted > 0 then ", took over " .. adopted .. " placed units" else "")
+		local header = name .. " (" .. tostring(why) .. ")" .. (if adopted > 0 then ", took over " .. adopted else "")
 		local function runOver(): boolean
 			return matchNow:result() ~= nil or matchNow:runId() ~= runId
+		end
+		local lastText = ""
+		local function show(text: string)
+			if text ~= lastText then
+				lastText = text
+				playLabel:SetText(text)
+			end
 		end
 		while not off() and not runner:finished() and not runOver() do
 			local event = runner:step()
 			local stats = runner.stats
-			statsLabel:SetText(
-				string.format(
-					"Placed %d, upgraded %d, skipped %d%s",
-					stats.placed,
-					stats.upgraded,
-					stats.skipped,
-					if stats.failedPlaces > 0 then ", " .. stats.failedPlaces .. " places refused" else ""
-				)
-			)
+			local counts =
+				string.format("placed %d, upgraded %d, skipped %d", stats.placed, stats.upgraded, stats.skipped)
 			if event.status == "did" then
-				playLabel:SetText(header .. "\n" .. runner.index - 1 .. " / " .. #macro.steps .. " done")
-				task.wait(play.options.stepDelay.Value)
+				show(header .. "\n" .. (runner.index - 1) .. " / " .. #macro.steps .. ", " .. counts)
+				-- a backlog (waves skipped fast) plays out without the gap, a frame apart
+				local nextStep = macro.steps[runner.index]
+				if nextStep and nextStep.wave < world.wave() then
+					task.wait()
+				else
+					task.wait(STEP_DELAY)
+				end
 			elseif event.status == "skipped" then
-				playLabel:SetText(
-					header .. "\nskipped " .. runner:describe(event.index) .. ": " .. tostring(event.reason)
-				)
-				task.wait(0.1)
+				show(header .. "\nskipped " .. runner:describe(event.index) .. ": " .. tostring(event.reason))
+				task.wait(0.05)
 			elseif event.status == "waiting" then
-				playLabel:SetText(header .. "\n" .. runner:describe() .. "\nwaiting: " .. tostring(event.reason))
-				task.wait(0.25)
+				show(header .. "\n" .. runner:describe() .. ": " .. tostring(event.reason) .. "\n" .. counts)
+				task.wait(0.15)
 			else
 				break
 			end
 		end
 		playingName = nil
 		if runner:finished() then
-			playLabel:SetText(header .. "\nfinished, " .. runner.stats.done .. " steps played")
+			show(header .. "\nfinished, " .. runner.stats.done .. " steps")
 		elseif runOver() then
-			playLabel:SetText(header .. "\nthe run ended at step " .. runner.index)
+			show(header .. "\nthe run ended at step " .. runner.index)
 		else
-			playLabel:SetText("Stopped at step " .. runner.index)
+			show("Stopped at step " .. runner.index)
 		end
 	end
 
-	-- one player per run: a replay or next stage resets the match in place, and each run gets a fresh player
-	-- (and a fresh macro pick), never the last run's half played state
+	-- one player per run: a replay or next stage resets the match in place and gets a fresh player and macro pick
 	local function runPlayback()
 		if not currentMatch or not lib then
 			playLabel:SetText("Playback works inside a match")
@@ -10234,31 +10209,35 @@ function panel.build(deps: Deps): Panel
 		end
 	end
 
-	play:toggle("play", {
-		Text = "Play macro",
+	main:toggle("play", {
+		Text = "Play",
 		Default = false,
-		Tooltip = "Plays the stage's macro, else the default, else the one selected",
+		Tooltip = "Plays this stage's macro, else the default, else the selected one",
 		Callback = function(on: boolean)
 			if on then
 				deps.jobs:run(PLAY_JOB, runPlayback)
 			else
 				deps.jobs:cancel(PLAY_JOB)
 				playingName = nil
-				playLabel:SetText("Idle")
+				playLabel:SetText("")
 			end
 		end,
 	})
 
-	-- stage bindings ------------------------------------------------------------------------------------------
+	main:button("Delete selected", function()
+		local name = selected()
+		if lib and name then
+			lib:delete(name)
+			deps.notify("Macro", "Deleted " .. name)
+			refreshLists()
+		end
+	end, "Removes the file and every stage binding to it", true)
 
-	-- pick a stage, then the macro it plays. both dropdowns show the bindings file (bindings.json), so they are
-	-- left out of the config: a config load must never rebind anything
-	local NONE = "None"
+	-- stage macros ---------------------------------------------------------------------------------------------
+
 	local stageLabels: { string } = {}
 	local stageIdOf: { [string]: string } = {}
 	local labelOf: { [string]: string } = {}
-	-- story first in play order, then every other mode's stages, then one entry per challenge rift map: the rift
-	-- always reports c01s01 but lands on a random map, so its macros are bound per map
 	local function addStage(label: string, key: string)
 		if labelOf[key] then
 			return
@@ -10284,11 +10263,11 @@ function panel.build(deps: Deps): Panel
 			addStage(string.format("%s: %s (%s)", stage.kind, stage.name, stage.id), stage.id)
 		end
 	end
+	-- the rift always reports c01s01 but lands on a random map, so its macros are bound per map
 	for _, map in world.RIFT_MAPS do
 		addStage("Challenge Rift on " .. map, world.RIFT_STAGE .. "@" .. map)
 	end
 	local here = world.bindingKey()
-	local bindingsLabel: any
 	local syncing = false
 
 	stages:dropdown("stage", {
@@ -10296,30 +10275,25 @@ function panel.build(deps: Deps): Panel
 		Values = stageLabels,
 		Default = (here and labelOf[here]) or stageLabels[1],
 		ignore = true,
-		Tooltip = "The stage to choose a macro for. Starts on the stage you are in",
 	})
 	stages:dropdown("macro", {
 		Text = "Plays",
 		Values = { NONE, table.unpack(names()) },
 		Default = NONE,
 		ignore = true,
-		Tooltip = "The macro this stage plays. None falls back to the default macro",
+		Tooltip = "None: this stage plays the default macro",
 	})
+	stages:dropdown("default", {
+		Text = "Default macro",
+		Values = { NONE, table.unpack(names()) },
+		Default = NONE,
+		ignore = true,
+		Tooltip = "Plays on every stage without a macro of its own",
+	})
+	local bindingsLabel = stages:label("", true)
 
 	local function pickedStage(): string?
 		return stageIdOf[stages.options.stage.Value or ""]
-	end
-
-	-- shows the picked stage's macro without binding anything
-	local function showStageMacro()
-		if not lib then
-			return
-		end
-		local stageId = pickedStage()
-		local bound = stageId and lib:bindings().levels[stageId]
-		syncing = true
-		stages.options.macro:SetValue(if bound and lib:exists(bound) then bound else NONE)
-		syncing = false
 	end
 
 	local function showBindings()
@@ -10332,97 +10306,251 @@ function panel.build(deps: Deps): Panel
 			table.insert(lines, stage .. " -> " .. name)
 		end
 		table.sort(lines)
-		if bindings.default then
-			table.insert(lines, "[default] -> " .. bindings.default)
-		end
-		bindingsLabel:SetText(if #lines > 0 then table.concat(lines, "\n") else "Nothing bound yet")
+		bindingsLabel:SetText(if #lines > 0 then table.concat(lines, "\n") else "No stage has a macro yet")
+		syncing = true
+		local stageId = pickedStage()
+		local bound = stageId and bindings.levels[stageId]
+		stages.options.macro:SetValue(if bound and lib:exists(bound) then bound else NONE)
+		stages.options.default:SetValue(
+			if bindings.default and lib:exists(bindings.default) then bindings.default else NONE
+		)
+		syncing = false
 	end
 
-	stages.options.stage:OnChanged(showStageMacro)
+	local function picked(option: any): string?
+		local value = option.Value
+		return if type(value) == "string" and value ~= NONE and value ~= "" then value else nil
+	end
+
+	stages.options.stage:OnChanged(showBindings)
 	stages.options.macro:OnChanged(function()
+		local stageId = pickedStage()
+		if syncing or not lib or not stageId then
+			return
+		end
+		local name = picked(stages.options.macro)
+		if lib:bindings().levels[stageId] ~= name then
+			lib:bind("level", stageId, name)
+			showBindings()
+		end
+	end)
+	stages.options.default:OnChanged(function()
 		if syncing or not lib then
 			return
 		end
-		local stageId = pickedStage()
-		if not stageId then
-			return
-		end
-		local value = stages.options.macro.Value
-		local name = if type(value) == "string" and value ~= NONE and value ~= "" then value else nil
-		if lib:bindings().levels[stageId] == name then
-			return
-		end
-		lib:bind("level", stageId, name)
-		deps.notify("Macro", if name then stageId .. " plays " .. name else stageId .. " uses the default")
-		showBindings()
-	end)
-	stages:button("Make selected the default", function()
-		local name = selected()
-		if lib and name then
+		local name = picked(stages.options.default)
+		if lib:bindings().default ~= name then
 			lib:bind("default", nil, name)
 			showBindings()
 		end
 	end)
-	bindingsLabel = stages:label("", true)
 
-	-- share ---------------------------------------------------------------------------------------------------
+	-- edit -----------------------------------------------------------------------------------------------------
 
-	share:button("Copy selected to clipboard", function()
+	edit:input("step", { Text = "Step number", Default = "1", Finished = false, ignore = true })
+	local stepLabel = edit:label("", true)
+
+	local function loadSelected(): format.Macro?
 		local name = selected()
 		if not lib or not name then
+			deps.notify("Macro", "Select a macro first")
+			return nil
+		end
+		local macro = lib:load(name)
+		return macro
+	end
+
+	local function stepIndex(macro: format.Macro): number?
+		local index = tonumber(edit.options.step.Value)
+		if not index or index < 1 or index > #macro.steps then
+			deps.notify("Macro", "Step " .. tostring(edit.options.step.Value) .. " is not in the macro")
+			return nil
+		end
+		return math.floor(index)
+	end
+
+	local function describeStep(step: format.Step, macro: format.Macro): string
+		local text: string = step.kind
+		if step.kind == "place" and step.unit then
+			text ..= " " .. world.unitName(macro.units[step.unit]) .. (if step.queued then " (queued)" else "")
+		elseif step.kind == "upgrade" then
+			text ..= " path " .. tostring(step.value) .. (if step.auto then " (auto)" else "")
+		elseif step.kind == "ability" and step.ability then
+			text ..= " " .. step.ability
+		elseif step.value ~= nil then
+			text ..= " " .. tostring(step.value)
+		end
+		return text .. (if step.tag then " #" .. step.tag else "") .. ", wave " .. step.wave
+	end
+
+	local function showStep()
+		local name = selected()
+		local macro = if lib and name then lib:load(name) else nil
+		if not macro then
+			stepLabel:SetText("")
 			return
 		end
-		local text, problem = lib:export(name)
-		if not text then
-			deps.notify("Macro", tostring(problem))
+		local index = tonumber(edit.options.step.Value) or 1
+		local lines = {}
+		for at = math.max(1, index - 1), math.min(#macro.steps, index + 1) do
+			table.insert(
+				lines,
+				(if at == index then "> " else "  ") .. at .. ". " .. describeStep(macro.steps[at], macro)
+			)
+		end
+		stepLabel:SetText(if #lines > 0 then table.concat(lines, "\n") else "No steps")
+	end
+
+	local function saveEdit(macro: format.Macro, note: string)
+		local ok, problem = (lib :: library.Library):save(macro)
+		deps.notify("Macro", if ok then note else tostring(problem))
+		describe()
+		showStep()
+	end
+
+	local function swapSteps(macro: format.Macro, a: number, b: number): boolean
+		macro.steps[a], macro.steps[b] = macro.steps[b], macro.steps[a]
+		if format.validate(macro) then
+			macro.steps[a], macro.steps[b] = macro.steps[b], macro.steps[a]
+			deps.notify("Macro", "That would act on a unit before it is placed")
+			return false
+		end
+		return true
+	end
+
+	edit:button("Show step", showStep)
+	edit:button("Delete step", function()
+		local macro = loadSelected()
+		local index = macro and stepIndex(macro)
+		if macro and index then
+			local step = macro.steps[index]
+			if step.kind == "place" then
+				-- a place takes every later step on its unit with it
+				local tag = step.tag
+				for at = #macro.steps, index, -1 do
+					if macro.steps[at].tag == tag then
+						table.remove(macro.steps, at)
+					end
+				end
+			else
+				table.remove(macro.steps, index)
+			end
+			saveEdit(macro, "Deleted step " .. index)
+		end
+	end)
+	edit:button("Move step up", function()
+		local macro = loadSelected()
+		local index = macro and stepIndex(macro)
+		if macro and index and index > 1 and swapSteps(macro, index, index - 1) then
+			edit.options.step:SetValue(tostring(index - 1))
+			saveEdit(macro, "Moved step up")
+		end
+	end)
+	edit:button("Move step down", function()
+		local macro = loadSelected()
+		local index = macro and stepIndex(macro)
+		if macro and index and index < #macro.steps and swapSteps(macro, index, index + 1) then
+			edit.options.step:SetValue(tostring(index + 1))
+			saveEdit(macro, "Moved step down")
+		end
+	end)
+	edit:input("wave", {
+		Text = "Set its wave, press Enter",
+		Default = "",
+		Finished = true,
+		ignore = true,
+		Callback = function(text: string)
+			local macro = loadSelected()
+			local index = macro and stepIndex(macro)
+			local wave = tonumber(text)
+			if macro and index and wave then
+				macro.steps[index].wave = math.max(0, math.floor(wave))
+				saveEdit(macro, "Step " .. index .. " now runs on wave " .. math.floor(wave))
+			end
+		end,
+	})
+
+	local unitLabels: { string } = {}
+	local unitIdOfLabel: { [string]: string } = {}
+	for _, unit in world.allUnits() do
+		local label = unit.name .. " (" .. unit.id .. ")"
+		table.insert(unitLabels, label)
+		unitIdOfLabel[label] = unit.id
+	end
+	edit:dropdown("from", { Text = "Replace unit", Values = {}, AllowNull = true, ignore = true })
+	edit:dropdown("to", { Text = "With", Values = unitLabels, AllowNull = true, ignore = true })
+	edit:button("Replace in this macro", function()
+		local macro = loadSelected()
+		local from = unitIdOfLabel[edit.options.from.Value or ""]
+		local to = unitIdOfLabel[edit.options.to.Value or ""]
+		if macro and from and to then
+			format.replaceUnit(macro, from, to)
+			saveEdit(macro, "Replaced " .. world.unitName(from) .. " with " .. world.unitName(to))
+			refreshLists()
+		end
+	end)
+
+	-- share ----------------------------------------------------------------------------------------------------
+
+	share:button("Copy selected", function()
+		local name = selected()
+		local text = if lib and name then lib:export(name) else nil
+		if not text or not name then
 			return
 		end
 		if capability.get().clipboard(text) then
-			deps.notify("Macro", "Copied " .. name .. " (" .. #text .. " characters)")
+			deps.notify("Macro", "Copied " .. name)
 		else
 			deps.notify("Macro", "No clipboard here; the file is " .. deps.folder .. "/macros/" .. name .. ".json")
 		end
 	end)
 	share:input("importText", {
-		Text = "Paste a macro",
+		Text = "Paste a macro, press Enter",
 		Default = "",
 		Placeholder = "the json, or a message with it inside",
-		Finished = false,
+		Finished = true,
 		ignore = true,
+		Callback = function(text: string)
+			if not lib or text == "" then
+				return
+			end
+			local macro, problem = lib:import(text, nil)
+			if not macro then
+				deps.notify("Macro", "Import failed: " .. tostring(problem))
+				return
+			end
+			share.options.importText:SetValue("")
+			deps.notify("Macro", "Imported " .. macro.name .. " (" .. #macro.steps .. " steps)")
+			refreshLists()
+			main.options.selected:SetValue(macro.name)
+		end,
 	})
-	share:button("Import pasted macro", function()
-		if not lib then
-			return
-		end
-		local macro, problem = lib:import(share.options.importText.Value, manage.options.newName.Value)
-		if not macro then
-			deps.notify("Macro", "Import failed: " .. tostring(problem))
-			return
-		end
-		share.options.importText:SetValue("")
-		deps.notify("Macro", "Imported " .. macro.name .. " (" .. #macro.steps .. " steps)")
-		refreshLists()
-		manage.options.selected:SetValue(macro.name)
-	end, "Never overwrites: a name that exists gets (2)")
-	share:label("Files dropped into " .. deps.folder .. "/macros show up after Refresh list", true)
 
 	refreshLists = function()
 		local list = names()
-		local current = selected()
-		manage.options.selected:SetValues(list)
-		if current and table.find(list, current) then
-			manage.options.selected:SetValue(current)
-		end
-		describe(selected())
+		main.options.selected:SetValues(list)
 		syncing = true
 		stages.options.macro:SetValues({ NONE, table.unpack(list) })
+		stages.options.default:SetValues({ NONE, table.unpack(list) })
+		local fromLabels = {}
+		local name = selected()
+		local macro = if lib and name then lib:load(name) else nil
+		if macro then
+			for _, id in macro.units do
+				table.insert(fromLabels, world.unitName(id) .. " (" .. id .. ")")
+			end
+		end
+		edit.options.from:SetValues(fromLabels)
 		syncing = false
-		showStageMacro()
+		describe()
 		showBindings()
 	end
 
-	showBindings()
-	showStageMacro()
+	main.options.selected:OnChanged(function()
+		refreshLists()
+		showStep()
+	end)
+	refreshLists()
 
 	return {
 		playing = function()
@@ -10466,7 +10594,9 @@ type Options = {
 type Recorder = {
 	macro: format.Macro,
 	untracked: number,
-	place: (self: Recorder, unitId: string, model: any, pos: { number }, cost: number?) -> number,
+	place: (self: Recorder, unitId: string, model: any, pos: { number }, cost: number?, queued: boolean?) -> number,
+	-- an ultimate used by hand
+	ability: (self: Recorder, model: any, name: string) -> (),
 	upgrade: (self: Recorder, model: any, path: number, cost: number?, auto: boolean?) -> (),
 	-- the game's auto upgrade switched on a unit: the path, or 0 for off
 	autoUpgrade: (self: Recorder, model: any, path: number) -> (),
@@ -10513,7 +10643,7 @@ function Recorder.tagOf(self: Impl, model: any): number?
 	return self._tags[model]
 end
 
-function Recorder.place(self: Impl, unitId: string, model: any, pos: { number }, cost: number?): number
+function Recorder.place(self: Impl, unitId: string, model: any, pos: { number }, cost: number?, queued: boolean?): number
 	local tag = format.nextTag(self.macro)
 	self._tags[model] = tag
 	push(self, {
@@ -10522,8 +10652,16 @@ function Recorder.place(self: Impl, unitId: string, model: any, pos: { number },
 		tag = tag,
 		pos = { pos[1], pos[2], pos[3] },
 		cost = cost,
+		queued = if queued then true else nil,
 	})
 	return tag
+end
+
+function Recorder.ability(self: Impl, model: any, name: string)
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "ability", tag = tag, ability = name })
+	end
 end
 
 local function tagged(self: Impl, model: any): number?
@@ -10592,7 +10730,7 @@ local format = {}
 format.NAME = "sottoro-acd-macro"
 format.VERSION = 1
 
-type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait" | "autoupgrade"
+type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait" | "autoupgrade" | "ability"
 
 type Step = {
 	kind: Kind,
@@ -10615,6 +10753,10 @@ type Step = {
 	value: any,
 	-- upgrade: done by the game's auto upgrade while it was on; playback leaves it to the game again
 	auto: boolean?,
+	-- place: it was queued (placed without the coins, the game's "Phantom" unit); playback queues it too
+	queued: boolean?,
+	-- ability: the ultimate's name
+	ability: string?,
 	-- wait: hold until this wave (and at, when set)
 	untilWave: number?,
 }
@@ -10644,10 +10786,11 @@ local KINDS: { [string]: boolean } = {
 	skip = true,
 	wait = true,
 	autoupgrade = true,
+	ability = true,
 }
 
 -- kinds that act on a placed unit
-local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true }
+local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true, ability = true }
 
 local MAX_STEPS = 5000
 
@@ -10725,6 +10868,9 @@ local function checkStep(step: any, index: number, unitCount: number, placed: { 
 		if step.kind == "autoupgrade" and step.value ~= 0 and step.value ~= 1 and step.value ~= 2 then
 			return where .. ": autoupgrade has no path (0, 1 or 2)"
 		end
+		if step.kind == "ability" and type(step.ability) ~= "string" then
+			return where .. ": ability has no ultimate name"
+		end
 		if not isNumber(step.tag) or not placed[step.tag] then
 			return where
 				.. ": "
@@ -10779,7 +10925,8 @@ function format.validate(macro: any): string?
 end
 
 -- only the fields the format knows survive, so an imported file cannot smuggle anything along
-local STEP_FIELDS = { "kind", "unit", "tag", "pos", "wave", "at", "waveAt", "cost", "value", "untilWave", "auto" }
+local STEP_FIELDS =
+	{ "kind", "unit", "tag", "pos", "wave", "at", "waveAt", "cost", "value", "untilWave", "auto", "queued", "ability" }
 
 local function cleanStep(step: any): Step
 	local out: any = {}
@@ -10955,6 +11102,10 @@ type World = {
 	target: (model: any, mode: any) -> boolean,
 	-- sets the game's own auto upgrade on a unit: path 1 or 2, 0 for off
 	autoUpgrade: (model: any, path: number) -> boolean,
+	-- uses the unit's ultimate by name; false while it is not ready
+	ability: ((model: any, name: string) -> boolean)?,
+	-- true while a placed unit is still queued (placed without the coins)
+	queued: ((model: any) -> boolean)?,
 	skip: () -> boolean,
 	-- true for a unit sold on purpose outside the macro (the Run tab's sell at a wave): never re-placed
 	retired: ((model: any) -> boolean)?,
@@ -11041,6 +11192,8 @@ type Fields = {
 	_dead: { [number]: boolean },
 	-- tag -> refused place rounds so far, and when the last one was
 	_placeTries: { [number]: number },
+	-- later place steps already done out of order while an upgrade saved up for its coins
+	_early: { [number]: boolean },
 	_placeTriedAt: { [number]: number },
 	-- tag -> index of the place step that made it, for replaceDead
 	_placeOf: { [number]: number },
@@ -11067,6 +11220,7 @@ function player.new(macro: format.Macro, world: World, options: Options?): Playe
 		_dead = {},
 		_placeOf = {},
 		_placeTries = {},
+		_early = {},
 		_placeTriedAt = {},
 		_stopped = nil,
 	}
@@ -11113,6 +11267,12 @@ end
 local function advance(self: Impl, status: "did" | "skipped", reason: string?): Event
 	local index = self.index
 	self.index += 1
+	-- place steps already done ahead of their turn
+	while self._early[self.index] do
+		self._early[self.index] = nil
+		self.index += 1
+		self.stats.done += 1
+	end
 	self._waitingSince = nil
 	self._waitingIndex = nil
 	if status == "did" then
@@ -11189,10 +11349,6 @@ local function tryPlace(self: Impl, uuid: any, step: format.Step): (any, string?
 		return model, nil
 	end
 	for _, nudge in self._options.nudges or DEFAULT_NUDGES do
-		if world.money() < (world.placeCost(uuid) or 0) then
-			-- something else spent the money mid-retry; wait instead of burning the ring
-			return nil, "money"
-		end
 		model = world.place(uuid, offset(pos, nudge))
 		if model then
 			return model, nil
@@ -11237,10 +11393,8 @@ local function doPlace(self: Impl, step: format.Step): Event
 	if world.placeBlocked(uuid) then
 		return wait(self, unitId .. " on cooldown or at its cap", true)
 	end
-	local short = moneyReady(self, world.placeCost(uuid))
-	if short then
-		return wait(self, short, false)
-	end
+	-- no wait for the coins: a place the coins do not cover yet is queued by the game ("Phantom") and lands by
+	-- itself when they come, exactly like the player's own placement, so playback keeps the recorded timing
 	local tries = self._placeTries[tag] or 0
 	local triedAt = self._placeTriedAt[tag]
 	if triedAt and world.elapsed() - triedAt < PLACE_RETRY_GAP then
@@ -11307,6 +11461,35 @@ local function boundModel(self: Impl, step: format.Step): (any, Event?)
 	return nil, advance(self, "skipped", "tag " .. tag .. " is gone")
 end
 
+-- how many steps ahead a place may be pulled forward while an upgrade saves up
+local LOOKAHEAD = 30
+
+-- while the current step saves up for an upgrade, a later place whose time has come goes out now (the game queues
+-- it if the coins are short): a placement never sits behind a pricey upgrade. true when one went out
+local function placeAhead(self: Impl): boolean
+	local world = self._world
+	local steps = self.macro.steps
+	for index = self.index + 1, math.min(#steps, self.index + LOOKAHEAD) do
+		local step = steps[index]
+		local tag = step.tag
+		if step.kind == "place" and tag and not self._early[index] and self._bound[tag] == nil and not self._dead[tag] then
+			if triggerReady(self, step) == nil then
+				local uuid = world.resolve(unitIdOf(self, step))
+				if uuid and not world.placeBlocked(uuid) then
+					local model = tryPlace(self, uuid, step)
+					if model then
+						self._bound[tag] = model
+						self._early[index] = true
+						self.stats.placed += 1
+						return true
+					end
+				end
+			end
+		end
+	end
+	return false
+end
+
 local PLAY_FLAG: { [string]: string } = {
 	skip = "playSkips",
 	sell = "playSells",
@@ -11352,6 +11535,17 @@ function Player.step(self: Impl): Event
 	if settled then
 		return settled
 	end
+	-- a unit still queued for its coins cannot be upgraded, sold or targeted yet
+	if world.queued and world.queued(model) then
+		placeAhead(self)
+		return wait(self, "waiting for the queued unit to land", false)
+	end
+	if kind == "ability" then
+		if world.ability and world.ability(model, step.ability :: string) then
+			return advance(self, "did")
+		end
+		return wait(self, "ultimate " .. tostring(step.ability) .. " not ready", true)
+	end
 	if kind == "autoupgrade" then
 		if self._options.playAutoUpgrade == false then
 			return advance(self, "skipped", "auto upgrade steps are off")
@@ -11371,6 +11565,7 @@ function Player.step(self: Impl): Event
 		end
 		local short = moneyReady(self, cost)
 		if short then
+			placeAhead(self)
 			return wait(self, short, false)
 		end
 		local upgraded, why = world.upgrade(model, path)
@@ -11378,9 +11573,15 @@ function Player.step(self: Impl): Event
 			self.stats.upgraded += 1
 			return advance(self, "did")
 		end
+		local reason = string.lower(tostring(why))
 		-- a locked path stays locked for the rest of the run
-		if why and string.find(string.lower(why), "locked", 1, true) then
+		if string.find(reason, "locked", 1, true) then
 			return advance(self, "skipped", "path " .. path .. " is locked")
+		end
+		-- the price was a guess and the coins fell short: that is a wait for coins, never a stuck step to skip
+		if string.find(reason, "coin", 1, true) or string.find(reason, "money", 1, true) then
+			placeAhead(self)
+			return wait(self, "saving up for the upgrade", false)
 		end
 		return wait(self, "upgrade refused: " .. tostring(why), true)
 	elseif kind == "sell" then
@@ -11459,6 +11660,17 @@ function live.world(currentMatch: match.Match): player.World
 		target = function(model: any, mode: any): boolean
 			return type(mode) == "string" and world.setTarget(model, mode)
 		end,
+		ability = function(model: any, name: string): boolean
+			for _, ultimate in world.ultimates(model) do
+				if ultimate.name == name then
+					return ultimate.ready and world.useUltimate(model, ultimate)
+				end
+			end
+			return false
+		end,
+		queued = function(model: any): boolean
+			return world.isQueued(model)
+		end,
 		autoUpgrade = function(model: any, path: number): boolean
 			return world.setGameAutoUpgrade(model, if path == 1 or path == 2 then path else nil)
 		end,
@@ -11478,7 +11690,7 @@ local function vectorOf(value: any): { number }?
 end
 
 -- watches our units and feeds the recorder. models already standing when it starts are left untagged
-function live.record(rec: recorder.Recorder): Watch
+local function watchRecord(rec: recorder.Recorder): Watch
 	local connections: { RBXScriptConnection } = {}
 	local perModel: { [Instance]: { RBXScriptConnection } } = {}
 	local known: { [Instance]: boolean } = {}
@@ -11661,6 +11873,235 @@ function live.record(rec: recorder.Recorder): Watch
 			for model in perModel do
 				drop(model)
 			end
+		end,
+	}
+end
+
+
+-- reads what the game's placement code holds while a unit is being placed: the ghost model it moves with the mouse
+-- (its root is the position PlaceUnit is sent), the slot number and the unit id. found by shape, not by index, so
+-- a game update that reorders the upvalues does not break it
+local function placingState(fn: any): (Vector3?, string?, string?)
+	local getUpvalues = (debug :: any).getupvalues or getupvalues
+	if type(getUpvalues) ~= "function" then
+		return nil, nil, nil
+	end
+	local ok, upvalues = pcall(getUpvalues, fn)
+	if not ok or type(upvalues) ~= "table" then
+		return nil, nil, nil
+	end
+	local pos: Vector3?, slot: string?, unitId: string? = nil, nil, nil
+	for _, value in upvalues do
+		if typeof(value) == "Instance" and value:IsA("Model") then
+			local root = value:FindFirstChild("HumanoidRootPart")
+			if root and root:IsA("BasePart") then
+				pos = root.Position
+			end
+		elseif type(value) == "number" and slot == nil then
+			slot = tostring(value)
+		elseif type(value) == "string" and string.match(value, "^u%d%d%d%d%d%d$") then
+			unitId = value
+		end
+	end
+	return pos, slot, unitId
+end
+
+-- records by wrapping the game's own unit functions, the way the Anime Adventures recorder wraps its endpoint:
+-- each action is kept the moment the player makes it, with what the game was sent. playback goes straight to the
+-- remotes (world.place / world.upgrade ...), so it is never recorded. the game's own auto upgrade runs on the
+-- server, so its upgrades are still read off the unit's counters. falls back to watching values when the game's
+-- module is not there
+function live.record(rec: recorder.Recorder): Watch
+	local actions = world.unitActions()
+	local patch = sottoro.patch
+	if type(actions) ~= "table" or not patch then
+		return watchRecord(rec)
+	end
+	local patches: { any } = {}
+	local connections: { RBXScriptConnection } = {}
+	-- models whose upgrade a hand call is making right now, so the counter watch does not count it twice
+	local manual: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+	local watched: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+
+	local function swap(owner: any, key: string, make: (original: any) -> any)
+		if type(owner) == "table" and type(rawget(owner, key)) == "function" then
+			local ok, made = pcall(patch.field, owner, key, make)
+			if ok then
+				table.insert(patches, made)
+			end
+		end
+	end
+
+	-- the server's auto upgrade: its switch is recorded by the hook, its upgrades from the counters
+	local function watchCounters(model: Instance)
+		if watched[model] then
+			return
+		end
+		watched[model] = true
+		local values = model:FindFirstChild("Values")
+		local upgrades = values and values:FindFirstChild("UpgradeValues")
+		for path = 1, 2 do
+			local counter = upgrades and upgrades:FindFirstChild("Path" .. path .. "Upgrades")
+			if counter and counter:IsA("ValueBase") then
+				local last = tonumber((counter :: any).Value) or 1
+				table.insert(
+					connections,
+					(counter :: any).Changed:Connect(function(value: any)
+						local now = tonumber(value) or last
+						if not manual[model] and world.gameAutoUpgradePath(model) ~= nil then
+							for _ = last + 1, now do
+								rec:upgrade(model, path, nil, true)
+							end
+						end
+						last = now
+					end)
+				)
+			end
+		end
+	end
+
+	-- placing: the global attempt_to_place_unit in the module's environment (UnitGameplayActions:1098)
+	local env = getfenv and pcall(getfenv, actions.upgrade_unit) and getfenv(actions.upgrade_unit)
+	if type(env) == "table" then
+		swap(env, "attempt_to_place_unit", function(original: any)
+			return function(...: any)
+				local pos, slot, unitId = placingState(original)
+				local before: { [Instance]: boolean } = {}
+				for _, model in world.myUnitsAndQueued() do
+					before[model] = true
+				end
+				local results = table.pack(original(...))
+				if pos and unitId then
+					task.spawn(function()
+						local found: Instance? = nil
+						sottoro.await.when(function()
+							for _, model in world.myUnitsAndQueued() do
+								if not before[model] and world.unitValue(model, "UnitID") == unitId then
+									local origin = world.unitValue(model, "HMRPOrigin")
+									if typeof(origin) ~= "Vector3" or (origin - (pos :: Vector3)).Magnitude < 2 then
+										found = model
+										return true
+									end
+								end
+							end
+							return false
+						end, 3)
+						if found then
+							local placed = found :: Instance
+							local at = pos :: Vector3
+							local slotInfo = world.slotFor(unitId :: string)
+							rec:place(unitId :: string, placed, { at.X, at.Y, at.Z }, slotInfo and world.placeCost(slotInfo), world.isQueued(placed))
+							watchCounters(placed)
+						end
+					end)
+				end
+				return table.unpack(results, 1, results.n)
+			end
+		end)
+	end
+
+	swap(actions, "upgrade_unit", function(original: any)
+		return function(model: any, path: any, ...: any)
+			local levels = {}
+			if typeof(model) == "Instance" then
+				manual[model] = true
+				for p = 1, 2 do
+					levels[p] = world.upgradeLevel(model, p)
+				end
+			end
+			local cost = if typeof(model) == "Instance" and (path == 1 or path == 2)
+				then world.upgradeCost(model, path)
+				else nil
+			local results = table.pack(original(model, path, ...))
+			if typeof(model) == "Instance" then
+				task.spawn(function()
+					-- the counter replicates a moment after the answer
+					sottoro.await.when(function()
+						return world.upgradeLevel(model, 1) > levels[1] or world.upgradeLevel(model, 2) > levels[2]
+					end, 1.5)
+					for p = 1, 2 do
+						for _ = levels[p] + 1, world.upgradeLevel(model, p) do
+							rec:upgrade(model, p, cost, false)
+						end
+					end
+					manual[model] = nil
+				end)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
+	swap(actions, "sell_unit", function(original: any)
+		return function(model: any, ...: any)
+			local results = table.pack(original(model, ...))
+			if typeof(model) == "Instance" then
+				task.spawn(function()
+					-- a confirm dialog sells later, through a second call; only a sale that happened counts
+					if sottoro.await.when(function()
+						return not world.alive(model)
+					end, 1.5) then
+						rec:sell(model)
+					end
+				end)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
+	swap(actions, "change_targeting", function(original: any)
+		return function(model: any, ...: any)
+			local before = typeof(model) == "Instance" and world.unitValue(model, "Targeting")
+			local results = table.pack(original(model, ...))
+			if typeof(model) == "Instance" then
+				task.spawn(function()
+					sottoro.await.when(function()
+						return world.unitValue(model, "Targeting") ~= before
+					end, 1.5)
+					local mode = world.unitValue(model, "Targeting")
+					if type(mode) == "string" and mode ~= before then
+						rec:target(model, mode)
+					end
+				end)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
+	swap(actions, "set_auto_upgrade", function(original: any)
+		return function(model: any, path: any, ...: any)
+			local results = table.pack(original(model, path, ...))
+			if typeof(model) == "Instance" then
+				rec:autoUpgrade(model, if path == 1 or path == 2 then path else 0)
+				watchCounters(model)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
+	swap(actions, "use_ultimate", function(original: any)
+		return function(model: any, ultimate: any, ...: any)
+			local results = table.pack(original(model, ultimate, ...))
+			if typeof(model) == "Instance" and typeof(ultimate) == "Instance" then
+				rec:ability(model, ultimate.Name)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+	end)
+
+	if #patches == 0 then
+		return watchRecord(rec)
+	end
+
+	return {
+		stop = function()
+			for index = #patches, 1, -1 do
+				pcall(patches[index].destroy, patches[index])
+			end
+			table.clear(patches)
+			for _, connection in connections do
+				connection:Disconnect()
+			end
+			table.clear(connections)
 		end,
 	}
 end
