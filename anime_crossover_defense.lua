@@ -10942,6 +10942,8 @@ type World = {
 	target: (model: any, mode: any) -> boolean,
 	-- sets the game's own auto upgrade on a unit: path 1 or 2, 0 for off
 	autoUpgrade: (model: any, path: number) -> boolean,
+	-- the next upgrade index on a path (starts at 1), for an auto upgrade off that must wait for the game
+	upgradeLevel: ((model: any, path: number) -> number)?,
 	-- uses the unit's ultimate by name; false while it is not ready
 	ability: ((model: any, name: string) -> boolean)?,
 	-- true while a placed unit is still queued (placed without the coins)
@@ -11390,7 +11392,28 @@ function Player.step(self: Impl): Event
 		if self._options.playAutoUpgrade == false then
 			return advance(self, "skipped", "auto upgrade steps are off")
 		end
-		world.autoUpgrade(model, tonumber(step.value) or 0)
+		local path = tonumber(step.value) or 0
+		if path == 0 and world.upgradeLevel then
+			-- the game switches auto upgrade off by itself once a unit is maxed, and older recordings kept that as a
+			-- step. a playback running behind would switch it off before the unit got there, so an off waits until
+			-- the unit has every upgrade it had at this point of the recording; past the step timeout auto upgrade
+			-- is simply left on (the game turns it off at the top anyway)
+			local wanted = { 1, 1 }
+			for at = 1, self.index - 1 do
+				local earlier = self.macro.steps[at]
+				if earlier.kind == "upgrade" and earlier.tag == step.tag then
+					local p = if earlier.value == 2 then 2 else 1
+					wanted[p] += 1
+				end
+			end
+			for p = 1, 2 do
+				local level = world.upgradeLevel(model, p)
+				if level and level < wanted[p] then
+					return wait(self, "auto upgrade still working (path " .. p .. " " .. level .. " / " .. wanted[p] .. ")", true)
+				end
+			end
+		end
+		world.autoUpgrade(model, path)
 		return advance(self, "did")
 	end
 	if kind == "upgrade" then
@@ -11508,6 +11531,9 @@ function live.world(currentMatch: match.Match): player.World
 			end
 			return false
 		end,
+		upgradeLevel = function(model: any, path: number): number
+			return world.upgradeLevel(model, path)
+		end,
 		queued = function(model: any): boolean
 			return world.isQueued(model)
 		end,
@@ -11577,7 +11603,12 @@ local function watchRecord(rec: recorder.Recorder): Watch
 			values:GetAttributeChangedSignal("AutoUpgradePath"):Connect(function()
 				local path = world.gameAutoUpgradePath(model)
 				if path ~= autoPath then
+					local was = autoPath
 					autoPath = path
+					-- the game turns it off by itself on a maxed path: that is not the player's switch
+					if path == nil and was and world.upgradeCost(model, was) == nil then
+						return
+					end
 					rec:autoUpgrade(model, path or 0)
 				end
 			end)
