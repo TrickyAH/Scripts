@@ -12939,6 +12939,13 @@ function engine.build(deps: Deps): { destroy: () -> () }
 								end
 								return true, "placed " .. name, false
 							end
+							-- "Cannot place more of this unit!" is the unit's cap, not the spot: no more this run (the
+							-- slot's Placements value does not always show it, 3 placed and 1 left was refused live)
+							local reason = string.lower(tostring(why))
+							if string.find(reason, "place more", 1, true) then
+								restingUntil[slot.key] = math.huge
+								return true, name .. " is at its cap for this stage", false
+							end
 							refused[spotKey(spot)] = true
 							refusals[slot.key] = (refusals[slot.key] or 0) + 1
 							if refusals[slot.key] >= REFUSALS_BEFORE_REST then
