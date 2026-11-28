@@ -7704,6 +7704,49 @@ function world.rewardsCollected(): any?
 	return if ok then answer else nil
 end
 
+-- GetRewardsCollectedData entries are what the end screen draws (AssetFrameTemplates.RewardFuncs, keyed by loadFunc or
+-- rewardType): unit / specificUnit1 / randomUnit1 / monthlyUnit (id, shinyID), item (id, amount), currency /
+-- currency1 (currencyType, amount), artifact / randomArtifact1 (id, rarity), trait (TraitID, Amount), exp (amount),
+-- title (titleID). one readable line each, "x3 Name"
+function world.rewardLines(rewards: any): { string }
+	local out = {}
+	if type(rewards) ~= "table" then
+		return out
+	end
+	for _, entry in rewards do
+		if type(entry) == "table" then
+			local kind = tostring(entry.loadFunc or entry.rewardType or "?")
+			local amount = tonumber(entry.amount or entry.Amount)
+			local prefix = if amount and amount > 1 then "x" .. amount .. " " else ""
+			local line: string
+			if string.find(kind, "[Uu]nit") then
+				local id = type(entry.id) == "string" and string.sub(entry.id, 1, 7) or nil
+				local shiny = type(entry.shinyID) == "string" and entry.shinyID ~= "s0" and entry.shinyID ~= ""
+				line = prefix
+					.. (if id then world.unitName(id) else tostring(entry.desc or "Random unit"))
+					.. (if shiny then " (Shiny)" else "")
+					.. " [unit]"
+			elseif kind == "item" then
+				line = prefix .. world.itemName(tostring(entry.id))
+			elseif string.find(kind, "^currency") then
+				line = tostring(amount or "?") .. " " .. tostring(entry.currencyType or "currency")
+			elseif kind == "exp" then
+				line = tostring(amount or "?") .. " XP"
+			elseif string.find(kind, "[Aa]rtifact") then
+				line = prefix .. "Artifact " .. tostring(entry.id or entry.desc or "") .. " (" .. tostring(entry.rarity or "?") .. ")"
+			elseif kind == "trait" then
+				line = prefix .. "Trait " .. tostring(entry.TraitID)
+			elseif kind == "title" then
+				line = "Title " .. tostring(entry.titleID)
+			else
+				line = prefix .. kind .. " " .. tostring(entry.id or entry.desc or "")
+			end
+			table.insert(out, line)
+		end
+	end
+	return out
+end
+
 -- LootAnimsContext:101 InventoryRemoteEvents.DisplayLootMiddle / DisplayLootSide (loot, extra, style)
 function world.lootEvents(): { RemoteEvent }
 	local out = {}
@@ -8713,7 +8756,7 @@ function webhook.build(box: any, deps: Deps): Webhook
 
 	local function send(embed: { [string]: any }, ping: boolean): boolean
 		local url = box.options.url.Value
-		if type(url) ~= "string" or not string.match(url, "^https://") then
+		if type(url) ~= "string" or not string.match(url, "^https?://") then
 			statusLabel:SetText("Type a webhook URL first")
 			return false
 		end
@@ -8773,45 +8816,56 @@ function webhook.build(box: any, deps: Deps): Webhook
 		table.insert(
 			connections,
 			currentMatch:onEnd(function(result: match.Result)
-				local send = box.options.send.Value or SEND[1]
-				if send == "Summon hits only" or (send == "Wins and summon hits" and not result.won) then
+				-- (was named `send` and hid the function below: every result message errored before it went out)
+				local choice = box.options.send.Value or SEND[1]
+				if choice == "Summon hits only" or (choice == "Wins and summon hits" and not result.won) then
 					return
 				end
 				local matchNow = currentMatch :: match.Match
 				local stageId = world.stageId() or "?"
 				local stage = world.stageById(stageId)
-				local rewards = table.clone(runLoot)
-				local collected = world.rewardsCollected()
-				if collected ~= nil then
-					flatten(collected, "", rewards, 0)
-				end
-				local fields = {
-					{
-						name = "Stage",
-						value = (if stage then stage.name .. " " else "") .. "(" .. stageId .. ")",
-						inline = true,
-					},
-					{ name = "Mode", value = tostring(world.gamemode() or "?"), inline = true },
-					{ name = "Difficulty", value = tostring(world.difficulty() or "?"), inline = true },
-					{
-						name = "Wave",
-						value = world.wave() .. " / " .. (if world.totalWaves() > 0
-							then tostring(world.totalWaves())
-							else "inf"),
-						inline = true,
-					},
-					{ name = "Time", value = clock(matchNow:elapsed()), inline = true },
-					{ name = "Lives left", value = tostring(world.lives()), inline = true },
-				}
-				if #rewards > 0 then
-					table.insert(fields, { name = "Rewards", value = table.concat(rewards, "\n"), inline = false })
-				end
-				send({
-					title = if result.won then "Stage cleared" else "Stage lost",
-					color = if result.won then GREEN else RED,
-					fields = fields,
-					timestamp = DateTime.now():ToIsoDate(),
-				}, result.won)
+				local wave, total, lives, elapsed = world.wave(), world.totalWaves(), world.lives(), matchNow:elapsed()
+				task.spawn(function()
+					-- the game's end screen waits for the drops on the ground to be picked up, then 2 s, before it asks
+					-- the server what was collected (EndOfGameContext:58); asked at once it came back empty
+					local drops = workspace:FindFirstChild("DebrisFolder")
+					drops = drops and drops:FindFirstChild("ItemDrop")
+					sottoro.await.when(function()
+						return drops == nil or #drops:GetChildren() == 0
+					end, 30)
+					task.wait(2.5)
+					local rewards = world.rewardLines(world.rewardsCollected())
+					if #rewards == 0 then
+						rewards = table.clone(runLoot)
+					end
+					local fields = {
+						{
+							name = "Stage",
+							value = (if stage then stage.name .. " " else "") .. "(" .. stageId .. ")",
+							inline = true,
+						},
+						{ name = "Mode", value = tostring(world.gamemode() or "?"), inline = true },
+						{ name = "Difficulty", value = tostring(world.difficulty() or "?"), inline = true },
+						{
+							name = "Wave",
+							value = wave .. " / " .. (if total > 0 then tostring(total) else "inf"),
+							inline = true,
+						},
+						{ name = "Time", value = clock(elapsed), inline = true },
+						{ name = "Lives left", value = tostring(lives), inline = true },
+						{
+							name = "Drops",
+							value = if #rewards > 0 then table.concat(rewards, "\n") else "none",
+							inline = false,
+						},
+					}
+					send({
+						title = if result.won then "Stage cleared" else "Stage lost",
+						color = if result.won then GREEN else RED,
+						fields = fields,
+						timestamp = DateTime.now():ToIsoDate(),
+					}, result.won)
+				end)
 			end)
 		)
 	end
