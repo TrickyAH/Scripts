@@ -9995,16 +9995,23 @@ function panel.build(deps: Deps): Panel
 			deps.notify("Macro", "This executor cannot save files")
 			return false
 		end
+		-- records into the selected macro only while it is empty (one just made with a name and Enter); a macro with
+		-- steps is never overwritten by a Record: a new one is made beside it
 		local name = selected()
-		if not name then
-			name = library.cleanName((world.stageId() or "macro") .. " " .. os.date("%m-%d %H%M"))
+		local existing = if name then lib:load(name) else nil
+		if not name or (existing and #existing.steps > 0) then
+			local base = library.cleanName((world.stageId() or "macro") .. " " .. os.date("%m-%d %H%M"))
+			local candidate, n = base, 2
+			while lib:exists(candidate) do
+				candidate = base .. " (" .. n .. ")"
+				n += 1
+			end
+			if name then
+				deps.notify("Macro", name .. " already has steps, so this records into " .. candidate)
+			end
+			name = candidate
 		end
 		local target = name :: string
-		-- a macro being redone keeps its old steps in macros_backup
-		local old = store and store.read(deps.folder .. "/macros/" .. target .. ".json")
-		if old and store then
-			store.write(deps.folder .. "/macros_backup/" .. target .. ".json", old)
-		end
 		local macro = format.new(target, world.stageId())
 		macro.createdAt = os.time()
 		local matchNow = currentMatch :: match.Match
