@@ -10076,6 +10076,12 @@ function panel.build(deps: Deps): Panel
 	})
 	play:toggle("playSells", { Text = "Play sells", Default = true })
 	play:toggle("playTargets", { Text = "Play targeting", Default = true })
+	play:toggle("playAutoUpgrade", {
+		Text = "Play the game's auto upgrade",
+		Default = true,
+		Tooltip = "Turns the game's auto upgrade on and off where the recording did, and leaves those upgrades to "
+			.. "the game. Off: buys every recorded upgrade itself",
+	})
 	local playLabel = play:label("Idle", true)
 	local statsLabel = play:label("", true)
 
@@ -10141,6 +10147,7 @@ function panel.build(deps: Deps): Panel
 			playSkips = false,
 			playSells = play.toggles.playSells.Value,
 			playTargets = play.toggles.playTargets.Value,
+			playAutoUpgrade = play.toggles.playAutoUpgrade.Value,
 			stepTimeout = play.options.timeout.Value,
 		})
 		-- a playback started mid run (a reload, or Play turned on late) takes over the units already standing on
@@ -10460,7 +10467,9 @@ type Recorder = {
 	macro: format.Macro,
 	untracked: number,
 	place: (self: Recorder, unitId: string, model: any, pos: { number }, cost: number?) -> number,
-	upgrade: (self: Recorder, model: any, path: number, cost: number?) -> (),
+	upgrade: (self: Recorder, model: any, path: number, cost: number?, auto: boolean?) -> (),
+	-- the game's auto upgrade switched on a unit: the path, or 0 for off
+	autoUpgrade: (self: Recorder, model: any, path: number) -> (),
 	sell: (self: Recorder, model: any) -> (),
 	target: (self: Recorder, model: any, mode: string) -> (),
 	skip: (self: Recorder) -> (),
@@ -10525,10 +10534,17 @@ local function tagged(self: Impl, model: any): number?
 	return tag
 end
 
-function Recorder.upgrade(self: Impl, model: any, path: number, cost: number?)
+function Recorder.upgrade(self: Impl, model: any, path: number, cost: number?, auto: boolean?)
 	local tag = tagged(self, model)
 	if tag then
-		push(self, { kind = "upgrade", tag = tag, value = path, cost = cost })
+		push(self, { kind = "upgrade", tag = tag, value = path, cost = cost, auto = if auto then true else nil })
+	end
+end
+
+function Recorder.autoUpgrade(self: Impl, model: any, path: number)
+	local tag = tagged(self, model)
+	if tag then
+		push(self, { kind = "autoupgrade", tag = tag, value = path })
 	end
 end
 
@@ -10576,7 +10592,7 @@ local format = {}
 format.NAME = "sottoro-acd-macro"
 format.VERSION = 1
 
-type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait"
+type Kind = "place" | "upgrade" | "sell" | "target" | "skip" | "wait" | "autoupgrade"
 
 type Step = {
 	kind: Kind,
@@ -10594,8 +10610,11 @@ type Step = {
 	waveAt: number?,
 	-- what it cost when recorded, for display only: playback asks the game for the live cost
 	cost: number?,
-	-- upgrade: the path, 1 (top) or 2 (bottom). target: the targeting mode (First, Last, Strongest ...)
+	-- upgrade: the path, 1 (top) or 2 (bottom). target: the targeting mode (First, Last, Strongest ...).
+	-- autoupgrade: the path the game's auto upgrade was set to, 0 when it was turned off
 	value: any,
+	-- upgrade: done by the game's auto upgrade while it was on; playback leaves it to the game again
+	auto: boolean?,
 	-- wait: hold until this wave (and at, when set)
 	untilWave: number?,
 }
@@ -10624,10 +10643,11 @@ local KINDS: { [string]: boolean } = {
 	target = true,
 	skip = true,
 	wait = true,
+	autoupgrade = true,
 }
 
 -- kinds that act on a placed unit
-local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true }
+local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true }
 
 local MAX_STEPS = 5000
 
@@ -10702,6 +10722,9 @@ local function checkStep(step: any, index: number, unitCount: number, placed: { 
 		if step.kind == "upgrade" and step.value ~= 1 and step.value ~= 2 then
 			return where .. ": upgrade has no path (1 or 2)"
 		end
+		if step.kind == "autoupgrade" and step.value ~= 0 and step.value ~= 1 and step.value ~= 2 then
+			return where .. ": autoupgrade has no path (0, 1 or 2)"
+		end
 		if not isNumber(step.tag) or not placed[step.tag] then
 			return where
 				.. ": "
@@ -10756,7 +10779,7 @@ function format.validate(macro: any): string?
 end
 
 -- only the fields the format knows survive, so an imported file cannot smuggle anything along
-local STEP_FIELDS = { "kind", "unit", "tag", "pos", "wave", "at", "waveAt", "cost", "value", "untilWave" }
+local STEP_FIELDS = { "kind", "unit", "tag", "pos", "wave", "at", "waveAt", "cost", "value", "untilWave", "auto" }
 
 local function cleanStep(step: any): Step
 	local out: any = {}
@@ -10930,6 +10953,8 @@ type World = {
 	upgrade: (model: any, path: number) -> (boolean, string?),
 	sell: (model: any) -> boolean,
 	target: (model: any, mode: any) -> boolean,
+	-- sets the game's own auto upgrade on a unit: path 1 or 2, 0 for off
+	autoUpgrade: (model: any, path: number) -> boolean,
 	skip: () -> boolean,
 	-- true for a unit sold on purpose outside the macro (the Run tab's sell at a wave): never re-placed
 	retired: ((model: any) -> boolean)?,
@@ -10946,6 +10971,8 @@ type Options = {
 	-- place a bound unit again when it is gone before its later steps
 	replaceDead: boolean?,
 	playSkips: boolean?,
+	-- flip the game's auto upgrade as recorded and leave its upgrades to it (false: buy every upgrade step)
+	playAutoUpgrade: boolean?,
 	playSells: boolean?,
 	playTargets: boolean?,
 	-- seconds a step may wait on something other than money before it is skipped
@@ -11325,7 +11352,18 @@ function Player.step(self: Impl): Event
 	if settled then
 		return settled
 	end
+	if kind == "autoupgrade" then
+		if self._options.playAutoUpgrade == false then
+			return advance(self, "skipped", "auto upgrade steps are off")
+		end
+		world.autoUpgrade(model, tonumber(step.value) or 0)
+		return advance(self, "did")
+	end
 	if kind == "upgrade" then
+		-- the game's auto upgrade, switched on by an earlier step, buys this one itself
+		if step.auto and self._options.playAutoUpgrade ~= false then
+			return advance(self, "did", "left to the game's auto upgrade")
+		end
 		local path = if step.value == 2 then 2 else 1
 		local cost = world.upgradeCost(model, path)
 		if cost == nil then
@@ -11421,6 +11459,9 @@ function live.world(currentMatch: match.Match): player.World
 		target = function(model: any, mode: any): boolean
 			return type(mode) == "string" and world.setTarget(model, mode)
 		end,
+		autoUpgrade = function(model: any, path: number): boolean
+			return world.setGameAutoUpgrade(model, if path == 1 or path == 2 then path else nil)
+		end,
 		skip = function(): boolean
 			return world.startNextWave()
 		end,
@@ -11471,6 +11512,25 @@ function live.record(rec: recorder.Recorder): Watch
 
 		local list: { RBXScriptConnection } = {}
 		perModel[model] = list
+
+		-- the game's auto upgrade (Values attribute AutoUpgradePath, set by SetAutoUpgrade): its switch is a step,
+		-- and the upgrades the game makes while it is on are marked auto, so playback flips the same switch
+		-- and leaves those upgrades to the game instead of chasing each one
+		local autoPath = world.gameAutoUpgradePath(model)
+		if autoPath then
+			rec:autoUpgrade(model, autoPath)
+		end
+		table.insert(
+			list,
+			values:GetAttributeChangedSignal("AutoUpgradePath"):Connect(function()
+				local path = world.gameAutoUpgradePath(model)
+				if path ~= autoPath then
+					autoPath = path
+					rec:autoUpgrade(model, path or 0)
+				end
+			end)
+		)
+
 		local upgrades = values:FindFirstChild("UpgradeValues")
 		for path = 1, 2 do
 			local counter = upgrades and upgrades:FindFirstChild("Path" .. path .. "Upgrades")
@@ -11481,7 +11541,7 @@ function live.record(rec: recorder.Recorder): Watch
 					(counter :: any).Changed:Connect(function(value: any)
 						local now = tonumber(value) or last
 						for _ = last + 1, now do
-							rec:upgrade(model, path, nil)
+							rec:upgrade(model, path, nil, autoPath ~= nil)
 						end
 						last = now
 					end)
