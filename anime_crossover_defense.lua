@@ -6392,6 +6392,7 @@ local match = __bundleRequire("games/animecrossover/match")
 local panel = __bundleRequire("games/animecrossover/macro/panel")
 local sottoro = __bundleRequire("sottoro")
 local summonModule = __bundleRequire("games/animecrossover/lobby/summon")
+local unitsModule = __bundleRequire("games/animecrossover/run/units")
 local webhookModule = __bundleRequire("games/animecrossover/run/webhook")
 local world = __bundleRequire("games/animecrossover/world")
 
@@ -6411,6 +6412,7 @@ local hub = sottoro.init({
 					"stage macros for every mode, challenge rift macros per map",
 					"auto summon with wanted units, a reserve and a cap, and going back to the lobby when one is on the banner (untested)",
 					"Discord webhook for stage results and summon hits (untested)",
+					"auto ability (the game's auto ultimate, or pressing ready ones) and auto upgrade (cheapest first, a path, a cap and a coin reserve, or the game's auto upgrade) (untested)",
 				},
 			},
 			{
@@ -6483,6 +6485,15 @@ local run = automationModule.build({
 	end,
 })
 
+local unitControls = unitsModule.build({
+	ability = ui:groupbox("Run", "right", "Auto ability", "zap"),
+	upgrade = ui:groupbox("Run", "right", "Auto upgrade", "arrow-up"),
+}, {
+	jobs = hub.jobs,
+	match = currentMatch,
+	macroPlaying = macros.playing,
+})
+
 summons = summonModule.build({
 	run = ui:groupbox("Summon", "left", "Auto summon", "sparkles"),
 	wanted = ui:groupbox("Summon", "right", "Wanted units", "target"),
@@ -6498,7 +6509,7 @@ summons = summonModule.build({
 ui:sessionPanel("Player", "left")
 
 hub.maid:add(function()
-	for _, object in { join, macros, run, summons, alerts } :: { any } do
+	for _, object in { join, macros, run, unitControls, summons, alerts } :: { any } do
 		pcall(object.destroy, object)
 	end
 	if currentMatch then
@@ -7259,6 +7270,10 @@ function world.place(slot: Slot, position: Vector3): (Model?, string?)
 	if not fn then
 		return nil, "no place remote"
 	end
+	local before: { [Instance]: boolean } = {}
+	for _, existing in world.myUnits() do
+		before[existing] = true
+	end
 	local ok, placed, message, model = guard.call(fn.InvokeServer, fn, slot.key, slot.modelId, slot.unitId, position)
 	if not ok then
 		return nil, tostring(placed)
@@ -7269,7 +7284,25 @@ function world.place(slot: Slot, position: Vector3): (Model?, string?)
 	if typeof(model) == "Instance" and model:IsA("Model") then
 		return model, nil
 	end
-	return nil, "placed but no model came back"
+	-- the server said yes and took the coins: never a refusal (that would place a second copy). the model is
+	-- found by its unit id near the spot once it replicates
+	local found: Model? = nil
+	sottoro.await.when(function()
+		for _, candidate in world.myUnits() do
+			if not before[candidate] and world.unitValue(candidate, "UnitID") == slot.unitId then
+				local origin = world.unitValue(candidate, "HMRPOrigin")
+				if typeof(origin) == "Vector3" and (origin - position).Magnitude < 4 then
+					found = candidate
+					return true
+				end
+			end
+		end
+		return false
+	end, 3)
+	if found then
+		return found, nil
+	end
+	return nil, "placed but the unit never showed up"
 end
 
 -- UnitGameplayActions:1554 UpgradeUnit:InvokeServer(model, path) with path 1 (top) or 2 (bottom), as the
@@ -7331,6 +7364,90 @@ function world.setTarget(model: Instance, mode: string): boolean
 		end, 1.5)
 	end
 	return world.unitValue(model, "Targeting") == mode
+end
+
+-- ultimates -------------------------------------------------------------------------------------------------------
+-- UnitInfoDisplay:2183 model.Ultimates.UltimateObjs holds ObjectValues pointing at each ultimate object, which has
+-- Ready (BoolValue), AutoUlt.<UserId> (BoolValue, the game's own auto ultimate switch) and DisplayName. a unit's
+-- AbilityModule.Ultimates[name].Menu means the ultimate opens a choice menu before it fires. NOT live tested
+
+type Ultimate = { object: Instance, name: string, ready: boolean, auto: boolean, menu: boolean }
+
+function world.ultimates(model: Instance): { Ultimate }
+	local out: { Ultimate } = {}
+	local holder = model:FindFirstChild("Ultimates")
+	local objects = holder and holder:FindFirstChild("UltimateObjs")
+	if not objects then
+		return out
+	end
+	local unitId = world.unitValue(model, "UnitID")
+	local units = ReplicatedStorage:FindFirstChild("Units")
+	local unitFolder = units and type(unitId) == "string" and units:FindFirstChild(unitId)
+	local abilityNode = unitFolder and unitFolder:FindFirstChild("AbilityModule")
+	local abilities: any = nil
+	if abilityNode then
+		local ok, result = guard.callNow(require, abilityNode)
+		abilities = if ok then result else nil
+	end
+	local userId = tostring(world.localPlayer().UserId)
+	for _, pointer in objects:GetChildren() do
+		local object = if pointer:IsA("ObjectValue") then pointer.Value else pointer
+		if object then
+			local autoFolder = object:FindFirstChild("AutoUlt")
+			local menu = false
+			if type(abilities) == "table" and type(abilities.Ultimates) == "table" then
+				local spec = abilities.Ultimates[object.Name]
+				menu = type(spec) == "table" and spec.Menu ~= nil
+			end
+			table.insert(out, {
+				object = object,
+				name = object.Name,
+				ready = valueOf(object, "Ready") == true,
+				auto = valueOf(autoFolder, userId) == true,
+				menu = menu,
+			})
+		end
+	end
+	return out
+end
+
+-- UnitGameplayActions:1288 AutoUltToggle:FireServer(on, model, unitId, ultimateName)
+function world.setAutoUltimate(model: Instance, ultimate: Ultimate, on: boolean): boolean
+	local event = remote({ "RemoteEvents", "UltimateRemoteEvents", "AutoUltToggle" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, on, model, world.unitValue(model, "UnitID"), ultimate.name))
+end
+
+-- UnitGameplayActions:1299 UseUltimate:FireServer(model, unitId, ultimateName, choice); choice is nil for an
+-- ultimate without a menu. the game refuses while the model has the UltimatesBlocked attribute
+function world.useUltimate(model: Instance, ultimate: Ultimate): boolean
+	if model:GetAttribute("UltimatesBlocked") then
+		return false
+	end
+	local event = remote({ "RemoteEvents", "UltimateRemoteEvents", "UseUltimate" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, model, world.unitValue(model, "UnitID"), ultimate.name, nil))
+end
+
+-- UnitGameplayActions:1283 SetAutoUpgrade:FireServer(model, path) with path 1, 2 or nil (off); the unit shows it
+-- as the Values attribute AutoUpgradePath. NOT live tested
+function world.setGameAutoUpgrade(model: Instance, path: number?): boolean
+	local folder = remote({ "RemoteEvents", "ChangeUnitRemoteEvents" })
+	local event = folder and folder:FindFirstChild("SetAutoUpgrade")
+	if not event then
+		return false
+	end
+	return (guard.callNow((event :: any).FireServer, event, model, path))
+end
+
+function world.gameAutoUpgradePath(model: Instance): number?
+	local values = model:FindFirstChild("Values")
+	local path = values and values:GetAttribute("AutoUpgradePath")
+	return tonumber(path)
 end
 
 -- StartNextWaveContext: StartNextWave:FireServer() both readies wave 1 and votes to skip to the next wave
@@ -7641,6 +7758,13 @@ sottoro.reexec = {
 		if queuedThisServer or type(queue) ~= "function" then
 			return false
 		end
+		-- a reload in the same server is a new copy of this file: the server's JobId, kept in getgenv, stops it
+		-- queueing a second run on top of the first copy's
+		local env = getgenv and getgenv()
+		if env and env.AnimeCrossoverQueuedJob == game.JobId then
+			queuedThisServer = true
+			return true
+		end
 		local source = getgenv and getgenv().AnimeCrossoverSource
 		if type(source) ~= "string" or source == "" then
 			source = sottoro.SOURCE
@@ -7650,6 +7774,9 @@ sottoro.reexec = {
 		end
 		local ok = pcall(queue, source)
 		queuedThisServer = ok
+		if ok and env then
+			env.AnimeCrossoverQueuedJob = game.JobId
+		end
 		return ok
 	end,
 }
@@ -7733,6 +7860,19 @@ end
 ---Build the hub.
 ---@param spec table manifest, tabs
 function sottoro.init(spec: any): any
+	---@note: a run queued for after a teleport starts before the new server has loaded, with no LocalPlayer
+	---yet; building then failed without a word, so the hub never came back after a teleport
+	if not game:IsLoaded() then
+		game.Loaded:Wait()
+	end
+	while playersService.LocalPlayer == nil do
+		task.wait(0.1)
+	end
+	local character = playersService.LocalPlayer.Character or playersService.LocalPlayer.CharacterAdded:Wait()
+	if character then
+		character:WaitForChild("HumanoidRootPart", 30)
+	end
+
 	local previous = shared.AnimeCrossoverHub
 	if type(previous) == "table" and type(previous.unload) == "function" then
 		pcall(previous.unload)
@@ -8621,6 +8761,444 @@ end
 return match
 end
 
+__bundleModules["games/animecrossover/run/units"] = function()
+--!strict
+-- the Run tab's unit cards: auto ability (ultimates) and auto upgrade for every unit you have placed
+--
+-- auto ability turns on the game's own auto ultimate switch on each ultimate (AutoUltToggle), or presses ready
+-- ultimates itself (UseUltimate) for the ones without a choice menu. auto upgrade either sets the game's own auto
+-- upgrade path on each unit (SetAutoUpgrade) or upgrades by itself, cheapest first, keeping a coin reserve. both
+-- are the game's own unit panel calls (UnitGameplayActions); NOT live tested yet
+
+local sottoro = __bundleRequire("sottoro")
+local match = __bundleRequire("games/animecrossover/match")
+local rules = __bundleRequire("games/animecrossover/rules")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+
+local units = {}
+
+type Deps = {
+	jobs: any,
+	match: match.Match?,
+	-- true while a macro is playing this run, so auto upgrade does not spend its coins
+	macroPlaying: (() -> boolean)?,
+}
+
+local ABILITY_MODES = { "Turn on the game's auto ultimate", "Press ready ultimates myself" }
+local UPGRADE_MODES = { "Upgrade it myself", "Use the game's auto upgrade" }
+local TICK = 0.5
+-- seconds before the same ultimate is pressed again, and before a refused upgrade is tried again
+local PRESS_GAP = 2
+local RETRY_GAP = 5
+
+function units.build(boxes: { ability: any, upgrade: any }, deps: Deps): { destroy: () -> () }
+	local ability, upgrade = boxes.ability, boxes.upgrade
+	local currentMatch = deps.match
+
+	ability:toggle("enabled", { Text = "Auto ability", Default = false })
+	ability:dropdown("mode", {
+		Text = "How",
+		Values = ABILITY_MODES,
+		Default = ABILITY_MODES[1],
+		Tooltip = "The game's switch handles ultimates with a target menu too; pressing only fires the others",
+	})
+	ability:slider("fromWave", { Text = "From wave", Default = 1, Min = 1, Max = 100, Rounding = 0 })
+	local abilityLabel = ability:label(if currentMatch then "Idle" else "Works inside a match", true)
+
+	upgrade:toggle("enabled", { Text = "Auto upgrade", Default = false })
+	upgrade:dropdown("mode", { Text = "How", Values = UPGRADE_MODES, Default = UPGRADE_MODES[1] })
+	upgrade:dropdown("path", {
+		Text = "Path",
+		Values = rules.UPGRADE_PATHS,
+		Default = "Top, then bottom",
+		Tooltip = "Top and bottom are the two upgrade paths in the unit panel. The game's own auto upgrade takes one",
+	})
+	upgrade:slider("fromWave", { Text = "From wave", Default = 1, Min = 1, Max = 100, Rounding = 0 })
+	upgrade:slider("maxLevel", {
+		Text = "Stop at upgrade (0 = all)",
+		Default = 0,
+		Min = 0,
+		Max = 15,
+		Rounding = 0,
+		Tooltip = "The highest upgrade per path it buys",
+	})
+	upgrade:slider("reserve", {
+		Text = "Keep coins",
+		Default = 0,
+		Min = 0,
+		Max = 100000,
+		Rounding = 0,
+		Tooltip = "Coins never spent on upgrades, for placing more units",
+	})
+	upgrade:toggle("pauseForMacro", {
+		Text = "Wait while a macro plays",
+		Default = true,
+		Tooltip = "A playing macro buys its own upgrades; this keeps auto upgrade from spending its coins",
+	})
+	local upgradeLabel = upgrade:label(if currentMatch then "Idle" else "Works inside a match", true)
+
+	-- ultimate object -> when it was last pressed or switched
+	local lastTouched: { [Instance]: number } = setmetatable({}, { __mode = "k" }) :: any
+	-- model -> path -> when an upgrade there was last refused (models share names, so keyed by the model)
+	local refusedAt: { [Instance]: { [number]: number } } = setmetatable({}, { __mode = "k" }) :: any
+
+	local function abilityTick()
+		if not ability.toggles.enabled.Value then
+			return
+		end
+		if world.wave() < ability.options.fromWave.Value then
+			abilityLabel:SetText("Waiting for wave " .. ability.options.fromWave.Value)
+			return
+		end
+		local press = ability.options.mode.Value == ABILITY_MODES[2]
+		local now = os.clock()
+		local switched, pressed, total = 0, 0, 0
+		for _, model in world.myUnits() do
+			if world.alive(model) then
+				for _, ultimate in world.ultimates(model) do
+					total += 1
+					local last = lastTouched[ultimate.object] or -math.huge
+					if press then
+						if ultimate.ready and not ultimate.menu and now - last >= PRESS_GAP then
+							lastTouched[ultimate.object] = now
+							if world.useUltimate(model, ultimate) then
+								pressed += 1
+							end
+						end
+					elseif not ultimate.auto and now - last >= PRESS_GAP then
+						lastTouched[ultimate.object] = now
+						if world.setAutoUltimate(model, ultimate, true) then
+							switched += 1
+						end
+					end
+				end
+			end
+		end
+		if total == 0 then
+			abilityLabel:SetText("No ultimates on your units yet")
+		elseif press then
+			if pressed > 0 then
+				abilityLabel:SetText("Pressed " .. pressed .. " ultimate" .. (if pressed == 1 then "" else "s"))
+			end
+		else
+			abilityLabel:SetText(
+				if switched > 0
+					then "Turned on auto for " .. switched .. " ultimates"
+					else total .. " ultimates on auto"
+			)
+		end
+	end
+
+	local function upgradeTick()
+		if not upgrade.toggles.enabled.Value then
+			return
+		end
+		if world.wave() < upgrade.options.fromWave.Value then
+			upgradeLabel:SetText("Waiting for wave " .. upgrade.options.fromWave.Value)
+			return
+		end
+		local setting = upgrade.options.path.Value or "Top, then bottom"
+		if upgrade.options.mode.Value == UPGRADE_MODES[2] then
+			-- the game's auto upgrade takes one path: the first of the setting
+			local path = if setting == "Bottom" or setting == "Bottom, then top" then 2 else 1
+			local set = 0
+			for _, model in world.myUnits() do
+				if world.alive(model) and world.gameAutoUpgradePath(model) ~= path then
+					if world.setGameAutoUpgrade(model, path) then
+						set += 1
+					end
+				end
+			end
+			upgradeLabel:SetText(
+				if set > 0 then "Set auto upgrade on " .. set .. " units" else "Game auto upgrade is on"
+			)
+			return
+		end
+		if upgrade.toggles.pauseForMacro.Value and deps.macroPlaying and deps.macroPlaying() then
+			upgradeLabel:SetText("Waiting: a macro is playing")
+			return
+		end
+		local now = os.clock()
+		local views: { rules.UnitView } = {}
+		for _, model in world.myUnits() do
+			if world.alive(model) then
+				local cost: { number? } = {}
+				local level = {}
+				for path = 1, 2 do
+					local refusals = refusedAt[model]
+					local refused = refusals ~= nil and now - (refusals[path] or -math.huge) < RETRY_GAP
+					cost[path] = if refused then nil else world.upgradeCost(model, path)
+					level[path] = world.upgradeLevel(model, path)
+				end
+				table.insert(views, { key = model, cost = cost, level = level })
+			end
+		end
+		local model, path, cost = rules.nextUpgrade(
+			views,
+			setting,
+			world.money(),
+			upgrade.options.reserve.Value,
+			upgrade.options.maxLevel.Value
+		)
+		if not model then
+			upgradeLabel:SetText(if #views == 0 then "No units placed" else "Waiting for coins")
+			return
+		end
+		local ok, why = world.upgrade(model, path :: number)
+		if ok then
+			upgradeLabel:SetText(
+				string.format(
+					"Upgraded %s, path %d, for %d",
+					world.unitName(world.unitValue(model, "UnitID")),
+					path,
+					cost
+				)
+			)
+		else
+			local refusals = refusedAt[model] or {}
+			refusals[path :: number] = now
+			refusedAt[model] = refusals
+			upgradeLabel:SetText("Upgrade refused: " .. tostring(why))
+		end
+	end
+
+	local loop: thread? = nil
+	if currentMatch then
+		loop = task.spawn(function()
+			while true do
+				pcall(abilityTick)
+				pcall(upgradeTick)
+				await.seconds(TICK)
+			end
+		end)
+	end
+
+	-- turning a mode off undoes the game switches it turned on
+	ability.toggles.enabled:OnChanged(function()
+		if ability.toggles.enabled.Value or not currentMatch then
+			return
+		end
+		if ability.options.mode.Value == ABILITY_MODES[1] then
+			for _, model in world.myUnits() do
+				for _, ultimate in world.ultimates(model) do
+					if ultimate.auto and lastTouched[ultimate.object] then
+						world.setAutoUltimate(model, ultimate, false)
+					end
+				end
+			end
+		end
+		abilityLabel:SetText("Idle")
+	end)
+	upgrade.toggles.enabled:OnChanged(function()
+		if upgrade.toggles.enabled.Value or not currentMatch then
+			return
+		end
+		if upgrade.options.mode.Value == UPGRADE_MODES[2] then
+			for _, model in world.myUnits() do
+				if world.gameAutoUpgradePath(model) ~= nil then
+					world.setGameAutoUpgrade(model, nil)
+				end
+			end
+		end
+		upgradeLabel:SetText("Idle")
+	end)
+
+	return {
+		destroy = function()
+			if loop and coroutine.status(loop) ~= "dead" then
+				pcall(task.cancel, loop)
+			end
+		end,
+	}
+end
+
+return units
+end
+
+__bundleModules["games/animecrossover/rules"] = function()
+--!strict
+-- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
+
+local rules = {}
+
+type StageView = { id: string, infinite: boolean }
+
+-- index of a difficulty in the game's order, 0 for none / unknown
+function rules.difficultyIndex(order: { string }, name: string?): number
+	if not name then
+		return 0
+	end
+	return table.find(order, name) or 0
+end
+
+-- story progression: the first stage (in play order) not yet cleared on a difficulty, walking difficulties
+-- from Normal up to `upTo`. cleared[stageId] is the highest difficulty cleared there. infinite stages are
+-- never picked. nil when everything up to `upTo` is cleared
+function rules.nextStory(
+	stages: { StageView },
+	cleared: { [string]: string },
+	order: { string },
+	upTo: string
+): (StageView?, string?)
+	local limit = rules.difficultyIndex(order, upTo)
+	for index = 1, limit do
+		local difficulty = order[index]
+		for _, stage in stages do
+			if not stage.infinite and rules.difficultyIndex(order, cleared[stage.id]) < index then
+				return stage, difficulty
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- the game unlocks one difficulty past the highest cleared (StageInfo.is_difficulty_unlocked)
+function rules.difficultyUnlocked(order: { string }, cleared: string?, wanted: string): boolean
+	local index = rules.difficultyIndex(order, wanted)
+	return index > 0 and index <= rules.difficultyIndex(order, cleared) + 1
+end
+
+-- what to send when a run ends, in order: the first the game accepts wins. "next" only after a win with a
+-- next level (the game hides the button otherwise)
+type EndPrefs = { action: string, won: boolean, hasNext: boolean }
+
+function rules.endChoice(prefs: EndPrefs): string?
+	if prefs.action == "Next stage" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "replay"
+	elseif prefs.action == "Replay" then
+		return "replay"
+	elseif prefs.action == "Lobby" then
+		return "backToLobby"
+	elseif prefs.action == "Next stage, lobby when none" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "backToLobby"
+	end
+	return nil
+end
+
+rules.END_ACTIONS = { "Next stage", "Next stage, lobby when none", "Replay", "Lobby" }
+
+-- the wanted units a banner shows right now, in banner order
+function rules.wantedOn(bannerUnits: { string }, wanted: { [string]: boolean }): { string }
+	local out = {}
+	for _, id in bannerUnits do
+		if wanted[id] then
+			table.insert(out, id)
+		end
+	end
+	return out
+end
+
+-- a banner rotation, as one string: the same units mean the same rotation
+function rules.bannerKey(bannerName: string, bannerUnits: { string }): string
+	return bannerName .. ":" .. table.concat(bannerUnits, ",")
+end
+
+type SummonPlan = {
+	have: number,
+	price: number,
+	-- summons per call, 1 or the banner's MaxSummon
+	batch: number,
+	-- currency kept back
+	reserve: number,
+	-- summons made this rotation and the cap for one rotation (0 = no cap)
+	done: number,
+	cap: number,
+}
+
+-- how many to summon in the next call, or 0 and why not
+function rules.nextSummon(plan: SummonPlan): (number, string?)
+	if plan.price <= 0 then
+		return 0, "unknown price"
+	end
+	local left = if plan.cap > 0 then plan.cap - plan.done else math.huge
+	if left <= 0 then
+		return 0, "summon cap reached for this banner"
+	end
+	local affordable = math.floor((plan.have - plan.reserve) / plan.price)
+	if affordable < 1 then
+		return 0, "not enough to summon"
+	end
+	local amount = math.min(plan.batch, affordable, left)
+	-- the game's buttons send 1 or a full batch: a short batch is sent as singles
+	if amount < plan.batch then
+		amount = 1
+	end
+	return amount, nil
+end
+
+-- auto upgrade -------------------------------------------------------------------------------------------------
+
+type UnitView = {
+	key: any,
+	-- next upgrade's cost per path, nil when that path is done or locked
+	cost: { number? },
+	-- next upgrade index per path (starts at 1)
+	level: { number },
+}
+
+rules.UPGRADE_PATHS = { "Top", "Bottom", "Top, then bottom", "Bottom, then top", "Cheapest" }
+
+-- the paths to try for a unit, in order, for a path setting
+local function pathOrder(setting: string): { number }
+	if setting == "Top" then
+		return { 1 }
+	elseif setting == "Bottom" then
+		return { 2 }
+	elseif setting == "Bottom, then top" then
+		return { 2, 1 }
+	end
+	return { 1, 2 }
+end
+
+-- the cheapest affordable upgrade across all units: the unit, the path and its cost. maxLevel caps the upgrade
+-- index per path (0 = no cap). nil when nothing is affordable
+function rules.nextUpgrade(
+	units: { UnitView },
+	setting: string,
+	money: number,
+	reserve: number,
+	maxLevel: number
+): (any?, number?, number?)
+	local budget = money - reserve
+	local bestKey, bestPath, bestCost = nil, nil, math.huge
+	for _, unit in units do
+		local order = pathOrder(setting)
+		for _, path in order do
+			local cost = unit.cost[path]
+			local underCap = maxLevel <= 0 or unit.level[path] <= maxLevel
+			if cost and underCap then
+				if cost <= budget and cost < bestCost then
+					bestKey, bestPath, bestCost = unit.key, path, cost
+				end
+				-- an ordered setting finishes the first path before the second; "Cheapest" weighs both
+				if setting ~= "Cheapest" then
+					break
+				end
+			end
+		end
+	end
+	if bestKey == nil then
+		return nil, nil, nil
+	end
+	return bestKey, bestPath, bestCost
+end
+
+-- skip votes stop at the wave limit; 0 = no limit
+function rules.shouldSkip(wave: number, skipUntil: number): boolean
+	return skipUntil <= 0 or wave < skipUntil
+end
+
+return rules
+end
+
 __bundleModules["games/animecrossover/lobby/summon"] = function()
 --!strict
 -- the Summon tab: auto summon on a banner, stop when a wanted unit is pulled, and in a match, go back to the lobby
@@ -8671,6 +9249,9 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 	local store = sottoro.files.detect()
 	local http = services.get("HttpService")
 	local statePath = deps.folder .. "/summon.json"
+	-- the hour the banner was last seen in the lobby. the match place has no ReplicatedInfo (no banners), so a
+	-- match can only tell that the hour has turned since, and the banner may have something new
+	local seenPath = deps.folder .. "/banner_seen.json"
 
 	-- rotation key -> { done = summons made, finished = true once it is over }
 	local rotations: { [string]: { done: number, finished: boolean? } } = {}
@@ -8683,6 +9264,25 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 			end
 		end
 	end
+	local function hourNow(): number
+		return math.floor(workspace:GetServerTimeNow() / 3600)
+	end
+
+	local function seenHour(): number?
+		local text = store and store.read(seenPath)
+		if not text then
+			return nil
+		end
+		local ok, value = pcall(http.JSONDecode, http, text)
+		return if ok and type(value) == "table" then tonumber(value.hour) else nil
+	end
+
+	local function markSeen()
+		if store then
+			store.write(seenPath, http:JSONEncode({ hour = hourNow() }))
+		end
+	end
+
 	local function saveRotations()
 		if store then
 			-- keep only the last few rotations
@@ -8783,9 +9383,12 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 	local function refreshBanner()
 		local banner = currentBanner()
 		if not banner then
-			bannerLabel:SetText("No banner found")
+			bannerLabel:SetText(
+				if world.isLobby() then "No banner found" else "The banner is only shown in the lobby"
+			)
 			return
 		end
+		markSeen()
 		local want = wantedSet()
 		local lines = {}
 		for _, id in banner.units do
@@ -8945,11 +9548,16 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 			return not run.toggles.onlyWanted.Value or #rules.wantedOn(banner.units, wantedSet()) > 0
 		end,
 		wantsLobby = function(): boolean
-			if not wanted.toggles.lobby.Value then
+			if not wanted.toggles.lobby.Value or next(wantedSet()) == nil then
 				return false
 			end
 			local banner = currentBanner()
-			if not banner or #rules.wantedOn(banner.units, wantedSet()) == 0 then
+			if not banner then
+				-- in a match: go and look once the hour has turned since the banner was last seen
+				local seen = seenHour()
+				return seen == nil or seen < hourNow()
+			end
+			if #rules.wantedOn(banner.units, wantedSet()) == 0 then
 				return false
 			end
 			local rotation = rotations[rotationOf(banner)]
@@ -8965,131 +9573,6 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 end
 
 return summon
-end
-
-__bundleModules["games/animecrossover/rules"] = function()
---!strict
--- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
-
-local rules = {}
-
-type StageView = { id: string, infinite: boolean }
-
--- index of a difficulty in the game's order, 0 for none / unknown
-function rules.difficultyIndex(order: { string }, name: string?): number
-	if not name then
-		return 0
-	end
-	return table.find(order, name) or 0
-end
-
--- story progression: the first stage (in play order) not yet cleared on a difficulty, walking difficulties
--- from Normal up to `upTo`. cleared[stageId] is the highest difficulty cleared there. infinite stages are
--- never picked. nil when everything up to `upTo` is cleared
-function rules.nextStory(
-	stages: { StageView },
-	cleared: { [string]: string },
-	order: { string },
-	upTo: string
-): (StageView?, string?)
-	local limit = rules.difficultyIndex(order, upTo)
-	for index = 1, limit do
-		local difficulty = order[index]
-		for _, stage in stages do
-			if not stage.infinite and rules.difficultyIndex(order, cleared[stage.id]) < index then
-				return stage, difficulty
-			end
-		end
-	end
-	return nil, nil
-end
-
--- the game unlocks one difficulty past the highest cleared (StageInfo.is_difficulty_unlocked)
-function rules.difficultyUnlocked(order: { string }, cleared: string?, wanted: string): boolean
-	local index = rules.difficultyIndex(order, wanted)
-	return index > 0 and index <= rules.difficultyIndex(order, cleared) + 1
-end
-
--- what to send when a run ends, in order: the first the game accepts wins. "next" only after a win with a
--- next level (the game hides the button otherwise)
-type EndPrefs = { action: string, won: boolean, hasNext: boolean }
-
-function rules.endChoice(prefs: EndPrefs): string?
-	if prefs.action == "Next stage" then
-		if prefs.won and prefs.hasNext then
-			return "nextLevel"
-		end
-		return "replay"
-	elseif prefs.action == "Replay" then
-		return "replay"
-	elseif prefs.action == "Lobby" then
-		return "backToLobby"
-	elseif prefs.action == "Next stage, lobby when none" then
-		if prefs.won and prefs.hasNext then
-			return "nextLevel"
-		end
-		return "backToLobby"
-	end
-	return nil
-end
-
-rules.END_ACTIONS = { "Next stage", "Next stage, lobby when none", "Replay", "Lobby" }
-
--- the wanted units a banner shows right now, in banner order
-function rules.wantedOn(bannerUnits: { string }, wanted: { [string]: boolean }): { string }
-	local out = {}
-	for _, id in bannerUnits do
-		if wanted[id] then
-			table.insert(out, id)
-		end
-	end
-	return out
-end
-
--- a banner rotation, as one string: the same units mean the same rotation
-function rules.bannerKey(bannerName: string, bannerUnits: { string }): string
-	return bannerName .. ":" .. table.concat(bannerUnits, ",")
-end
-
-type SummonPlan = {
-	have: number,
-	price: number,
-	-- summons per call, 1 or the banner's MaxSummon
-	batch: number,
-	-- currency kept back
-	reserve: number,
-	-- summons made this rotation and the cap for one rotation (0 = no cap)
-	done: number,
-	cap: number,
-}
-
--- how many to summon in the next call, or 0 and why not
-function rules.nextSummon(plan: SummonPlan): (number, string?)
-	if plan.price <= 0 then
-		return 0, "unknown price"
-	end
-	local left = if plan.cap > 0 then plan.cap - plan.done else math.huge
-	if left <= 0 then
-		return 0, "summon cap reached for this banner"
-	end
-	local affordable = math.floor((plan.have - plan.reserve) / plan.price)
-	if affordable < 1 then
-		return 0, "not enough to summon"
-	end
-	local amount = math.min(plan.batch, affordable, left)
-	-- the game's buttons send 1 or a full batch: a short batch is sent as singles
-	if amount < plan.batch then
-		amount = 1
-	end
-	return amount, nil
-end
-
--- skip votes stop at the wave limit; 0 = no limit
-function rules.shouldSkip(wave: number, skipUntil: number): boolean
-	return skipUntil <= 0 or wave < skipUntil
-end
-
-return rules
 end
 
 __bundleModules["games/animecrossover/macro/panel"] = function()
@@ -9497,7 +9980,27 @@ function panel.build(deps: Deps): Panel
 			playTargets = play.toggles.playTargets.Value,
 			stepTimeout = play.options.timeout.Value,
 		})
-		local header = name .. " (" .. tostring(why) .. ")"
+		-- a playback started mid run (a reload, or Play turned on late) takes over the units already standing on
+		-- its spots instead of placing them a second time
+		local claimed: { [Instance]: boolean } = {}
+		local adopted = runner:adopt(function(unitId: string, pos: { number }): any?
+			local spot = Vector3.new(pos[1], pos[2], pos[3])
+			for _, model in world.myUnits() do
+				local origin = world.unitValue(model, "HMRPOrigin")
+				if
+					not claimed[model]
+					and world.alive(model)
+					and world.unitValue(model, "UnitID") == unitId
+					and typeof(origin) == "Vector3"
+					and (origin - spot).Magnitude < 1.5
+				then
+					claimed[model] = true
+					return model
+				end
+			end
+			return nil
+		end)
+		local header = name .. " (" .. tostring(why) .. ")" .. (if adopted > 0 then ", took over " .. adopted .. " placed units" else "")
 		local function runOver(): boolean
 			return matchNow:result() ~= nil or matchNow:runId() ~= runId
 		end
@@ -10301,6 +10804,8 @@ type Player = {
 	index: number,
 	stats: Stats,
 	step: (self: Player) -> Event,
+	-- binds place steps to units already standing (a playback restarted mid run); returns how many
+	adopt: (self: Player, find: (unitId: string, pos: { number }) -> any?) -> number,
 	describe: (self: Player, index: number?) -> string,
 	finished: (self: Player) -> boolean,
 }
@@ -10320,9 +10825,18 @@ local DEFAULT_NUDGES: { { number } } = {
 	{ -1.5, -1.5 },
 	{ 1.5, -1.5 },
 	{ -1.5, 1.5 },
+	{ 3, 0 },
+	{ -3, 0 },
+	{ 0, 3 },
+	{ 0, -3 },
 }
 
 local DEFAULT_TIMEOUT = 90
+
+-- a refused place is tried again this many times, this many seconds apart, before its tag is given up: a unit
+-- or an enemy standing on the spot for a moment, or a refusal that clears, must not cost the run its unit
+local PLACE_TRIES = 6
+local PLACE_RETRY_GAP = 3
 
 type Fields = {
 	macro: format.Macro,
@@ -10335,6 +10849,9 @@ type Fields = {
 	_bound: { [number]: any },
 	-- tags whose place step was given up; their steps are skipped
 	_dead: { [number]: boolean },
+	-- tag -> refused place rounds so far, and when the last one was
+	_placeTries: { [number]: number },
+	_placeTriedAt: { [number]: number },
 	-- tag -> index of the place step that made it, for replaceDead
 	_placeOf: { [number]: number },
 	_waitingSince: number?,
@@ -10359,6 +10876,8 @@ function player.new(macro: format.Macro, world: World, options: Options?): Playe
 		_bound = {},
 		_dead = {},
 		_placeOf = {},
+		_placeTries = {},
+		_placeTriedAt = {},
 		_stopped = nil,
 	}
 	for index, step in macro.steps do
@@ -10492,10 +11011,30 @@ local function tryPlace(self: Impl, uuid: any, step: format.Step): (any, string?
 	return nil, why or "refused"
 end
 
+function Player.adopt(self: Impl, find: (unitId: string, pos: { number }) -> any?): number
+	local count = 0
+	for _, step in self.macro.steps do
+		local tag = step.tag
+		if step.kind == "place" and tag and self._bound[tag] == nil and step.pos then
+			local model = find(unitIdOf(self, step), step.pos)
+			if model then
+				self._bound[tag] = model
+				count += 1
+			end
+		end
+	end
+	return count
+end
+
 local function doPlace(self: Impl, step: format.Step): Event
 	local world = self._world
 	local tag = step.tag :: number
 	local unitId = unitIdOf(self, step)
+	-- already standing there (adopted from before a restart): nothing to place
+	local standing = self._bound[tag]
+	if standing and world.alive(standing) then
+		return advance(self, "did")
+	end
 	local uuid = world.resolve(unitId)
 	if not uuid then
 		if self._options.skipMissing == false then
@@ -10512,19 +11051,32 @@ local function doPlace(self: Impl, step: format.Step): Event
 	if short then
 		return wait(self, short, false)
 	end
+	local tries = self._placeTries[tag] or 0
+	local triedAt = self._placeTriedAt[tag]
+	if triedAt and world.elapsed() - triedAt < PLACE_RETRY_GAP then
+		return wait(self, "placing " .. unitId .. " again (try " .. tries + 1 .. " of " .. PLACE_TRIES .. ")", false)
+	end
 	local model, why = tryPlace(self, uuid, step)
 	if model then
 		self._bound[tag] = model
 		self._dead[tag] = nil
+		self._placeTries[tag] = nil
+		self._placeTriedAt[tag] = nil
 		self.stats.placed += 1
 		return advance(self, "did")
 	end
 	if why == "money" then
 		return wait(self, "money", false)
 	end
+	tries += 1
+	self._placeTries[tag] = tries
+	self._placeTriedAt[tag] = world.elapsed()
+	if tries < PLACE_TRIES then
+		return wait(self, "place refused (" .. tostring(why) .. "), trying again", false)
+	end
 	self.stats.failedPlaces += 1
 	self._dead[tag] = true
-	return advance(self, "skipped", "could not place " .. unitId .. ": " .. tostring(why))
+	return advance(self, "skipped", "could not place " .. unitId .. " after " .. tries .. " tries: " .. tostring(why))
 end
 
 -- the model a tagged step acts on. a unit that is gone is placed again when replaceDead is on, by
