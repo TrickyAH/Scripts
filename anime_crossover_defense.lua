@@ -12419,6 +12419,11 @@ __bundleModules["games/animecrossover/autoplay/engine"] = function()
 -- hotbar slot has its own settings: how many, from which wave, where along the path (0% spawn .. 100% base), how
 -- far off the path, priority, which upgrade path and how far. adapted from the Anime Adventures autoplay engine
 --
+-- where: one placement point for every slot (0% spawn .. 100% base) with a spread either side of it along the path,
+-- or each slot's own point; the same % is laid on every enemy path and units go to the path with the fewest of
+-- yours. a preview draws the point, the spread and the next spot in the world (parts with CanQuery off, so the
+-- ground raycasts never hit them)
+--
 -- a spot is found by raycasting down onto ground the unit may stand on (PlaceGround / PlaceAir), outside the map's
 -- no-place boxes, off the road and clear of other units, then sent with the game's own place call. spots that worked
 -- are remembered per stage and slot and tried first next run. it stands down while a macro plays this run.
@@ -12453,6 +12458,13 @@ local SEARCH_STEP = 1.5
 local SPACING = 2.2
 local ROAD_CLEARANCE = 2
 local COVERAGE_TRIES = 40
+-- studs searched around each anchor inside a spread, and the smallest gap between anchors (path fraction)
+local ANCHOR_REACH = 8
+local MIN_WINDOW_STEP = 0.02
+-- a coverage spot or learned spot counts as inside the spread with this much slack (path fraction)
+local WINDOW_SLACK = 0.02
+local PREVIEW_EVERY = 1.5
+local PREVIEW_FOLDER = "AnimeCrossoverAutoplayPreview"
 -- a unit refused this many times rests for REST seconds so the units behind it get their turn
 local REFUSALS_BEFORE_REST = 6
 local REST = 30
@@ -12500,6 +12512,42 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		Text = "Reuse spots that worked",
 		Default = true,
 		Tooltip = "Per stage and slot. The next run places where this one succeeded",
+	})
+	main:toggle("shared", {
+		Text = "One placement point for every slot",
+		Default = true,
+		Tooltip = "On: every slot uses the point and distance below. Off: each slot card's own Along the path",
+	})
+	main:slider("point", {
+		Text = "Placement point",
+		Default = 40,
+		Min = 0,
+		Max = 100,
+		Rounding = 0,
+		Suffix = "%",
+		Tooltip = "0 is where enemies spawn, 100 is your base. Laid on every enemy path",
+	})
+	main:slider("spread", {
+		Text = "Spread along the path",
+		Default = 10,
+		Min = 0,
+		Max = 50,
+		Rounding = 0,
+		Suffix = "%",
+		Tooltip = "How far before and after the point units may go. 0 packs them around the point",
+	})
+	main:slider("distance", {
+		Text = "Distance from path",
+		Default = 3,
+		Min = 1,
+		Max = 20,
+		Rounding = 0,
+		Suffix = " studs",
+	})
+	main:toggle("preview", {
+		Text = "Show where it places",
+		Default = true,
+		Tooltip = "Draws the point (white), the spread (blue) and the next unit's spot (green) on the map",
 	})
 	main:button("Forget learned spots for this stage", function()
 		local stageId = world.bindingKey()
@@ -12621,9 +12669,60 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		return math.floor(pos.X * 2) .. ":" .. math.floor(pos.Z * 2)
 	end
 
-	local function findSpot(slot: world.Slot, settings: any, samples: { plan.Sample }): Vector3?
+	-- the point, spread and distance a slot places by
+	local function placementOf(settings: any): (number, number, number)
+		local spread = main.options.spread.Value / 100
+		if main.toggles.shared.Value or not settings then
+			return main.options.point.Value / 100, spread, main.options.distance.Value
+		end
+		return settings.options.pathPercent.Value / 100, spread, settings.options.distance.Value
+	end
+
+	local function inWindow(samples: { plan.Sample }, pos: plan.Point, centre: number, spread: number): boolean
+		return math.abs(plan.progressAt(samples, pos) - centre) <= spread + WINDOW_SLACK
+	end
+
+	-- the paths with the fewest of your units beside them first, so a two lane map gets both lanes covered
+	local function pathsByLoad(paths: { { plan.Sample } }): { { plan.Sample } }
+		if #paths <= 1 then
+			return paths
+		end
+		local load: { [number]: number } = {}
+		for _, model in world.myUnits() do
+			local origin = world.unitValue(model, "HMRPOrigin")
+			if typeof(origin) == "Vector3" then
+				local point = { origin.X, origin.Y, origin.Z }
+				local nearest, nearestDistance = 1, math.huge
+				for index, samples in paths do
+					local d = plan.distanceToPath(samples, point)
+					if d < nearestDistance then
+						nearest, nearestDistance = index, d
+					end
+				end
+				load[nearest] = (load[nearest] or 0) + 1
+			end
+		end
+		local order = {}
+		for index in paths do
+			table.insert(order, index)
+		end
+		table.sort(order, function(a, b)
+			return (load[a] or 0) < (load[b] or 0)
+		end)
+		local out = {}
+		for _, index in order do
+			table.insert(out, paths[index])
+		end
+		return out
+	end
+
+	-- coverage spots cost a lot to score, so they are kept per path, range, distance and point for the run
+	local coverageCache: { [string]: { plan.Point } } = {}
+
+	local function findSpot(slot: world.Slot, settings: any, paths: { { plan.Sample } }): Vector3?
 		local kind = world.placeType(slot)
 		local taken = world.takenSpots()
+		local centre, spread, distance = placementOf(settings)
 		local function usable(pos: plan.Point): Vector3?
 			local ground = world.groundAt(pos[1], pos[3], kind)
 			if not ground or refused[spotKey(ground)] then
@@ -12633,38 +12732,57 @@ function engine.build(deps: Deps): { destroy: () -> () }
 			if not plan.clear(point, taken, SPACING) then
 				return nil
 			end
-			if plan.distanceToPath(samples, point) < ROAD_CLEARANCE then
-				return nil
+			for _, samples in paths do
+				if plan.distanceToPath(samples, point) < ROAD_CLEARANCE then
+					return nil
+				end
 			end
 			if world.inNoPlaceBox(ground) then
 				return nil
 			end
 			return ground
 		end
-		if main.toggles.learn.Value then
-			for _, pos in learned[slot.key] or {} do
-				local ground = usable(pos)
-				if ground then
-					return ground
-				end
-			end
-		end
 		local range = world.unitRange(slot)
-		local bias = settings.options.pathPercent.Value / 100
-		if main.toggles.coverage.Value and range > 0 then
-			local spots = plan.coverageSpots(samples, range, settings.options.distance.Value, bias)
-			for index = 1, math.min(#spots, COVERAGE_TRIES) do
-				local ground = usable(spots[index])
-				if ground then
-					return ground
+		local step = math.max(MIN_WINDOW_STEP, spread / 8)
+		local reach = if spread > 0 then ANCHOR_REACH else SEARCH_REACH
+		for _, samples in pathsByLoad(paths) do
+			if main.toggles.learn.Value then
+				for _, pos in learned[slot.key] or {} do
+					if inWindow(samples, pos, centre, spread) then
+						local ground = usable(pos)
+						if ground then
+							return ground
+						end
+					end
 				end
 			end
-		end
-		local anchor = plan.at(samples, bias).pos
-		for _, pos in plan.candidates(samples, anchor, settings.options.distance.Value, SEARCH_REACH, SEARCH_STEP) do
-			local ground = usable(pos)
-			if ground then
-				return ground
+			if main.toggles.coverage.Value and range > 0 then
+				local key = table.concat({ tostring(samples), range, distance, centre }, ":")
+				local spots = coverageCache[key]
+				if not spots then
+					spots = {}
+					for _, pos in plan.coverageSpots(samples, range, distance, centre) do
+						if inWindow(samples, pos, centre, spread) then
+							table.insert(spots, pos)
+						end
+					end
+					coverageCache[key] = spots
+				end
+				for index = 1, math.min(#spots, COVERAGE_TRIES) do
+					local ground = usable(spots[index])
+					if ground then
+						return ground
+					end
+				end
+			end
+			for _, progress in plan.window(centre, spread, step) do
+				local anchor = plan.at(samples, progress).pos
+				for _, pos in plan.candidates(samples, anchor, distance, reach, SEARCH_STEP) do
+					local ground = usable(pos)
+					if ground then
+						return ground
+					end
+				end
 			end
 		end
 		return nil
@@ -12682,7 +12800,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 	end
 
 	-- one placement attempt: acted, a note for the status, and saving (coins are held back for a placement)
-	local function tryPlace(samples: { plan.Sample }, stageId: string?): (boolean, string?, boolean)
+	local function tryPlace(paths: { { plan.Sample } }, stageId: string?): (boolean, string?, boolean)
 		local slots = world.slots()
 		table.sort(slots, function(a, b)
 			local ca, cb = config(a.key), config(b.key)
@@ -12714,7 +12832,7 @@ function engine.build(deps: Deps): { destroy: () -> () }
 							return false, waitingOn, true
 						end
 					else
-						local ground = findSpot(slot, settings, samples)
+						local ground = findSpot(slot, settings, paths)
 						if not ground then
 							waitingOn = waitingOn or (name .. ": no free spot")
 						else
@@ -12787,15 +12905,15 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		return true, "upgraded " .. name .. ", path " .. pick.path
 	end
 
-	local function samplesNow(): { plan.Sample }
-		local best: { plan.Sample } = {}
+	local function pathsNow(): { { plan.Sample } }
+		local out = {}
 		for _, nodes in world.enemyPaths() do
 			local samples = plan.resample(nodes, SAMPLE_STEP)
-			if #samples > #best then
-				best = samples
+			if #samples > 1 then
+				table.insert(out, samples)
 			end
 		end
-		return best
+		return out
 	end
 
 	local function off(): boolean
@@ -12804,13 +12922,14 @@ function engine.build(deps: Deps): { destroy: () -> () }
 
 	local function run()
 		local matchNow = currentMatch :: match.Match
-		local samples: { plan.Sample } = {}
+		local paths: { { plan.Sample } } = {}
 		local runId = -1
 		while not off() do
 			if matchNow:runId() ~= runId then
 				-- a replay or next stage: a new map, new refusals
 				runId = matchNow:runId()
-				samples = {}
+				paths = {}
+				table.clear(coverageCache)
 				table.clear(refused)
 				table.clear(restingUntil)
 				table.clear(refusals)
@@ -12822,16 +12941,16 @@ function engine.build(deps: Deps): { destroy: () -> () }
 				statusLabel:SetText("A macro is playing this run")
 				task.wait(1)
 			else
-				if #samples == 0 then
-					samples = samplesNow()
+				if #paths == 0 then
+					paths = pathsNow()
 				end
 				local stageId = world.bindingKey()
 				if stageId then
 					loadLearned(stageId)
 				end
 				local acted, note, saving = false, nil :: string?, false
-				if #samples > 0 then
-					acted, note, saving = tryPlace(samples, stageId)
+				if #paths > 0 then
+					acted, note, saving = tryPlace(paths, stageId)
 				else
 					note = "no enemy path found on this map"
 				end
@@ -12849,6 +12968,100 @@ function engine.build(deps: Deps): { destroy: () -> () }
 		statusLabel:SetText("Off")
 	end
 
+	-- preview ----------------------------------------------------------------------------------------------------
+
+	local previewFolder: Folder? = nil
+
+	local function clearPreview()
+		if previewFolder then
+			previewFolder:Destroy()
+			previewFolder = nil
+		end
+	end
+
+	local function marker(parent: Instance, pos: Vector3, size: number, color: Color3, transparency: number)
+		local part = Instance.new("Part")
+		part.Anchored = true
+		part.CanCollide = false
+		part.CanQuery = false
+		part.CanTouch = false
+		part.CastShadow = false
+		part.Shape = Enum.PartType.Ball
+		part.Material = Enum.Material.Neon
+		part.Color = color
+		part.Transparency = transparency
+		part.Size = Vector3.new(size, size, size)
+		part.Position = pos
+		part.Parent = parent
+	end
+
+	local WHITE, BLUE, GREEN = Color3.fromRGB(255, 255, 255), Color3.fromRGB(80, 160, 255), Color3.fromRGB(90, 230, 120)
+
+	local function drawPreview(paths: { { plan.Sample } })
+		clearPreview()
+		local folder = Instance.new("Folder")
+		folder.Name = PREVIEW_FOLDER
+		local centre, spread = placementOf(nil)
+		for _, samples in paths do
+			for index, sample in samples do
+				if index % 2 == 0 and math.abs(sample.progress - centre) <= spread then
+					marker(folder, Vector3.new(sample.pos[1], sample.pos[2] + 0.5, sample.pos[3]), 0.6, BLUE, 0.35)
+				end
+			end
+			local at = plan.at(samples, centre).pos
+			marker(folder, Vector3.new(at[1], at[2] + 1, at[3]), 1.6, WHITE, 0.1)
+		end
+		-- the spot the next placement would take: the first slot, by priority, still short of its count
+		local slots = world.slots()
+		table.sort(slots, function(a, b)
+			local ca, cb = config(a.key), config(b.key)
+			return (if ca then ca.options.priority.Value else 99) < (if cb then cb.options.priority.Value else 99)
+		end)
+		local counts = countBySlot()
+		for _, slot in slots do
+			local settings = config(slot.key)
+			if settings and settings.toggles.on.Value then
+				local cap = settings.options.count.Value
+				if slot.placements > 0 then
+					cap = math.min(cap, slot.placements)
+				end
+				if (counts[slot.key] or 0) < cap then
+					local ground = findSpot(slot, settings, paths)
+					if ground then
+						marker(folder, ground + Vector3.new(0, 1, 0), 1.4, GREEN, 0.1)
+					end
+					break
+				end
+			end
+		end
+		folder.Parent = workspace
+		previewFolder = folder
+	end
+
+	local previewLoop: thread? = nil
+	if currentMatch then
+		previewLoop = task.spawn(function()
+			local paths: { { plan.Sample } } = {}
+			local runId = -1
+			while true do
+				local matchNow = currentMatch :: match.Match
+				if matchNow:runId() ~= runId then
+					runId = matchNow:runId()
+					paths = {}
+				end
+				if main.toggles.preview.Value then
+					if #paths == 0 then
+						paths = pathsNow()
+					end
+					pcall(drawPreview, paths)
+				else
+					clearPreview()
+				end
+				task.wait(PREVIEW_EVERY)
+			end
+		end)
+	end
+
 	local JOB = "animecrossover/autoplay"
 	main.toggles.enabled:OnChanged(function()
 		if main.toggles.enabled.Value and currentMatch then
@@ -12862,6 +13075,10 @@ function engine.build(deps: Deps): { destroy: () -> () }
 	return {
 		destroy = function()
 			deps.jobs:cancel(JOB)
+			if previewLoop and coroutine.status(previewLoop) ~= "dead" then
+				pcall(task.cancel, previewLoop)
+			end
+			clearPreview()
 		end,
 	}
 end
@@ -12952,6 +13169,39 @@ function plan.at(samples: { Sample }, progress: number): Sample
 		end
 	end
 	return best
+end
+
+-- the progress (0 spawn .. 1 base) of the route point nearest pos
+function plan.progressAt(samples: { Sample }, pos: Point): number
+	local best, bestProgress = math.huge, 0
+	for _, sample in samples do
+		local d = dist2(sample.pos, pos)
+		if d < best then
+			best = d
+			bestProgress = sample.progress
+		end
+	end
+	return bestProgress
+end
+
+-- progress values from the centre outward across [centre - spread, centre + spread], clamped to the route:
+-- centre first, then alternately later and earlier, `step` apart
+function plan.window(centre: number, spread: number, step: number): { number }
+	local out = { math.clamp(centre, 0, 1) }
+	if spread <= 0 or step <= 0 then
+		return out
+	end
+	local offset = step
+	while offset <= spread + 1e-9 do
+		for _, sign in { 1, -1 } do
+			local value = centre + sign * offset
+			if value >= 0 and value <= 1 then
+				table.insert(out, value)
+			end
+		end
+		offset += step
+	end
+	return out
 end
 
 -- how close a spot is to the route, in studs
