@@ -6391,6 +6391,8 @@ local joinerModule = __bundleRequire("games/animecrossover/lobby/joiner")
 local match = __bundleRequire("games/animecrossover/match")
 local panel = __bundleRequire("games/animecrossover/macro/panel")
 local sottoro = __bundleRequire("sottoro")
+local summonModule = __bundleRequire("games/animecrossover/lobby/summon")
+local webhookModule = __bundleRequire("games/animecrossover/run/webhook")
 local world = __bundleRequire("games/animecrossover/world")
 
 -- the published file, run again in the next server after every lobby <-> match teleport
@@ -6402,6 +6404,15 @@ local hub = sottoro.init({
 		name = "Anime Crossover Defense",
 		status = "beta",
 		changelog = {
+			{
+				version = "0.2.0",
+				changes = {
+					"auto join raids, elemental caverns, the challenge rift, daily and weekly challenges, chaos boss and the infinity leaderboard (untested)",
+					"stage macros for every mode, challenge rift macros per map",
+					"auto summon with wanted units, a reserve and a cap, and going back to the lobby when one is on the banner (untested)",
+					"Discord webhook for stage results and summon hits (untested)",
+				},
+			},
 			{
 				version = "0.1.0",
 				changes = {
@@ -6416,6 +6427,8 @@ local hub = sottoro.init({
 		{ name = "Join", icon = "log-in" },
 		{ name = "Macro", icon = "clapperboard" },
 		{ name = "Run", icon = "flag" },
+		{ name = "Summon", icon = "sparkles" },
+		{ name = "Webhook", icon = "send" },
 		{ name = "Player", icon = "user" },
 	},
 })
@@ -6428,6 +6441,14 @@ local function ready(fn: () -> ())
 	ui:onReady(fn)
 end
 
+-- built further down; auto join waits while it summons, and the run end asks it about the lobby
+local summons: summonModule.Summon
+
+local alerts = webhookModule.build(ui:groupbox("Webhook", "left", "Discord", "send"), {
+	match = currentMatch,
+	notify = hub.notify,
+})
+
 local join = joinerModule.build({
 	join = ui:groupbox("Join", "left", "Auto join", "log-in"),
 	status = ui:groupbox("Join", "right", "Status", "activity"),
@@ -6435,6 +6456,9 @@ local join = joinerModule.build({
 	jobs = hub.jobs,
 	notify = hub.notify,
 	ready = ready,
+	busy = function(): boolean
+		return summons ~= nil and summons.busy()
+	end,
 })
 
 local macros = panel.build({
@@ -6454,12 +6478,27 @@ local run = automationModule.build({
 	notify = hub.notify,
 	ready = ready,
 	match = currentMatch,
+	wantsLobby = function(): boolean
+		return summons ~= nil and summons.wantsLobby()
+	end,
+})
+
+summons = summonModule.build({
+	run = ui:groupbox("Summon", "left", "Auto summon", "sparkles"),
+	wanted = ui:groupbox("Summon", "right", "Wanted units", "target"),
+	banner = ui:groupbox("Summon", "right", "Banner now", "image"),
+}, {
+	jobs = hub.jobs,
+	notify = hub.notify,
+	ready = ready,
+	folder = folder,
+	alert = alerts.summonHit,
 })
 
 ui:sessionPanel("Player", "left")
 
 hub.maid:add(function()
-	for _, object in { join, macros, run } :: { any } do
+	for _, object in { join, macros, run, summons, alerts } :: { any } do
 		pcall(object.destroy, object)
 	end
 	if currentMatch then
@@ -6607,6 +6646,67 @@ function world.storyStages(): { Stage }
 	return out
 end
 
+-- StageInfo.StageIDs[stageId] = the stage's table (Name, StageType, ...), for every mode's stages
+function world.stageById(stageId: string): { name: string, kind: string }?
+	local info = world.stageInfo()
+	local stage = info and type(info.StageIDs) == "table" and info.StageIDs[stageId]
+	if type(stage) ~= "table" then
+		return nil
+	end
+	return { name = tostring(stage.Name or stageId), kind = tostring(stage.StageType or "?") }
+end
+
+-- ModuleScripts.ChallengeRift's map list (its getMapFromSeed picks one per floor), copied 2026-11-28
+world.RIFT_STAGE = "c01s01"
+world.RIFT_MAPS = {
+	"World1Level1",
+	"World1Level2",
+	"World1Level3",
+	"World2Level1",
+	"World2Level2",
+	"World2Level3",
+	"World3Level1",
+	"World3Level2",
+	"World3Level3",
+	"World4Level1",
+	"World4Level2",
+	"World4Level3",
+	"World5Level1",
+	"World5Level2",
+	"World5Level3",
+}
+
+-- what a stage macro is bound under: the stage id, or for the challenge rift the rift plus this floor's map
+-- (GameRules.MapName)
+function world.bindingKey(): string?
+	local stageId = world.stageId()
+	if stageId == world.RIFT_STAGE then
+		local map = world.gameRule("MapName")
+		if type(map) == "string" and map ~= "" then
+			return stageId .. "@" .. map
+		end
+	end
+	return stageId
+end
+
+-- every stage id StageInfo knows, with its name and type, for the stage macro picker
+function world.allStages(): { { id: string, name: string, kind: string } }
+	local info = world.stageInfo()
+	local out = {}
+	if not info or type(info.StageIDs) ~= "table" then
+		return out
+	end
+	for id, stage in info.StageIDs do
+		if type(id) == "string" and type(stage) == "table" then
+			table.insert(out, { id = id, name = tostring(stage.Name or id), kind = tostring(stage.StageType or "?") })
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.id < b.id
+	end)
+	return out
+end
+
 -- DIFFICULTY_PROGRESSION.Story.Order: Normal, Hard, Extreme, Nightmare (Nightmare needs the commander line)
 function world.difficulties(): { string }
 	local info = world.stageInfo()
@@ -6648,9 +6748,15 @@ end
 -- Workspace.TeleportRoomStory.Teleporters.Story: 8 rooms, each with Values.ChamberStatus (0 free, 1 owned,
 -- 2 stage picked), Values.OwnerName and a HitBox part
 function world.freeStoryRoom(): Instance?
-	local hub = workspace:FindFirstChild("TeleportRoomStory")
+	return world.freeRoom("TeleportRoomStory", "Story")
+end
+
+-- the same rooms exist per mode, 8 each: TeleportRoomRaid.Teleporters.Raid, TeleportRoomEleCaverns.Teleporters
+-- .EleCaverns, TeleportRoomArtifactRift.Teleporters.ArtifactRift (mapped 2026-11-28, only Story entered live)
+function world.freeRoom(hubName: string, folderName: string): Instance?
+	local hub = workspace:FindFirstChild(hubName)
 	local teleporters = hub and hub:FindFirstChild("Teleporters")
-	local rooms = teleporters and teleporters:FindFirstChild("Story")
+	local rooms = teleporters and teleporters:FindFirstChild(folderName)
 	if not rooms then
 		return nil
 	end
@@ -6690,6 +6796,24 @@ function world.selectStage(stage: Stage, difficulty: string): boolean
 	return (guard.callNow(event.FireServer, event, stage.world, stage.stage, stage.id, difficulty))
 end
 
+-- RaidPlayContext:91 SelectRaid(stageId, difficulty) in a raid room. NOT live tested (raids need level 20)
+function world.selectRaid(stageId: string, difficulty: string): boolean
+	local event = remote({ "RemoteEvents", "Teleporters", "SelectRaid" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, stageId, difficulty))
+end
+
+-- ElementalCavernsContext:20 SelectEleCavern(element, difficulty) in a cavern room. NOT live tested (level 10)
+function world.selectCavern(element: string, difficulty: string): boolean
+	local event = remote({ "RemoteEvents", "Teleporters", "SelectEleCavern" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, element, difficulty))
+end
+
 function world.startTeleport(): boolean
 	local event = remote({ "RemoteEvents", "Teleporters", "StartTeleport" })
 	if not event then
@@ -6721,6 +6845,225 @@ end
 function world.roomStatus(room: Instance): (number?, string?)
 	local values = room:FindFirstChild("Values")
 	return valueOf(values, "ChamberStatus"), valueOf(values, "StageID")
+end
+
+-- other modes ----------------------------------------------------------------------------------------------------
+-- mapped from the client on 2026-11-28 (place version 512). the test account was level 1, under every one of
+-- these modes' gates, so none of this is live tested: PlayerLevelRequirements has Raid 20, ElementalCaverns 10,
+-- ChallengeRift 10, DailyChallenge 25
+
+function world.playerLevel(): number
+	return tonumber(valueOf(world.localPlayer(), "Level")) or 0
+end
+
+world.LEVEL_GATES = { Raid = 20, ElementalCaverns = 10, ChallengeRift = 10, DailyChallenge = 25 }
+
+type Raid = { id: string, name: string }
+
+-- StageInfo.Raids[raidId] = { StageID, Name, ... }: raid001 Double Dungeon, raid002 Hell Dimension
+function world.raids(): { Raid }
+	local info = world.stageInfo()
+	local out: { Raid } = {}
+	if not info or type(info.Raids) ~= "table" then
+		return out
+	end
+	for key, raid in info.Raids do
+		if type(raid) == "table" then
+			table.insert(out, { id = tostring(raid.StageID or key), name = tostring(raid.Name or key) })
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.id < b.id
+	end)
+	return out
+end
+
+function world.raidDifficulties(): { string }
+	local info = world.stageInfo()
+	local order = info
+		and info.DIFFICULTY_PROGRESSION
+		and info.DIFFICULTY_PROGRESSION.Raid
+		and info.DIFFICULTY_PROGRESSION.Raid.Order
+	return if type(order) == "table" then table.clone(order) else { "Normal", "Hard", "Extreme", "Hell" }
+end
+
+-- ReplicatedInfo.Gamemodes.RaidOpen: raids only run while it is true
+function world.raidOpen(): boolean
+	local info = ReplicatedStorage:FindFirstChild("ReplicatedInfo")
+	local modes = info and info:FindFirstChild("Gamemodes")
+	return valueOf(modes, "RaidOpen") == true
+end
+
+local function cavernsInfo(): any?
+	return module("ElementalCavernsInfo", { "ModuleScriptsRojo", "ElementalCavernsInfo" })
+end
+
+-- ElementalCavernsInfo.elementOrder / difficultyOrder: Fire .. Spirit, Normal / Hard / Nightmare
+function world.cavernElements(): { string }
+	local info = cavernsInfo()
+	return if info and type(info.elementOrder) == "table" then table.clone(info.elementOrder) else {}
+end
+
+function world.cavernDifficulties(): { string }
+	local info = cavernsInfo()
+	return if info and type(info.difficultyOrder) == "table"
+		then table.clone(info.difficultyOrder)
+		else { "Normal", "Hard", "Nightmare" }
+end
+
+-- ChallengeRiftContext:44 ChallengeRiftShared.Remotes.GetStateRF() -> { ReachedFloor, SelectedFloor, Claimed }
+function world.riftState(): any?
+	local fn = remote({ "ChallengeRiftShared", "Remotes", "GetStateRF" })
+	if not fn then
+		return nil
+	end
+	local ok, state = guard.call(fn.InvokeServer, fn)
+	return if ok and type(state) == "table" then state else nil
+end
+
+-- ChallengeRift UI:395 Teleporters.ChallengeRiftTP(floor), sent from anywhere, for a floor up to ReachedFloor
+function world.enterRift(floor: number): boolean
+	local event = remote({ "RemoteEvents", "Teleporters", "ChallengeRiftTP" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, floor))
+end
+
+-- ChaosBossClientFacade:27 ChaosBossGamemodeRE("start_game")
+function world.startChaosBoss(): boolean
+	local event = remote({ "RemoteEvents", "ChaosBossGamemode", "ChaosBossGamemodeRE" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, "start_game"))
+end
+
+-- InfLeaderboardsClientInterface:381 InfLeaderboardsRE("start_game", "Solo") (the board's Play button)
+function world.startInfinityBoard(): boolean
+	local event = remote({ "RemoteEvents", "InfLeaderboards", "InfLeaderboardsRE" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, "start_game", "Solo"))
+end
+
+-- DailyChallenge_Context:136 PartyActionRE("Create", "Daily" | "Weekly"), then the party's Start button sends
+-- PartyActionRE("Start"); a party of one plays solo
+function world.challengeParty(action: string, ...: any): boolean
+	local event = remote({ "DailyChallengeShared", "Remotes", "PartyActionRE" })
+	if not event then
+		return false
+	end
+	return (guard.callNow(event.FireServer, event, action, ...))
+end
+
+-- banners and summons ----------------------------------------------------------------------------------------------
+
+type Banner = { name: string, units: { string }, price: number, currency: string, max: number }
+
+-- ReplicatedInfo.Banners.<name>: Units.Unit1..4 (unit ids), Price, Currency ("Gems" / "Ethereal Coins"),
+-- MaxSummon. Banner1 (the standard banner) rotates every hour (ReplicatedInfo.Time.TimeLeft.HourLeft) and the
+-- server fires Time.UpdBanner. checked live 2026-11-28 in the lobby
+function world.banners(): { [string]: Banner }
+	local out: { [string]: Banner } = {}
+	local info = ReplicatedStorage:FindFirstChild("ReplicatedInfo")
+	local folder = info and info:FindFirstChild("Banners")
+	if not folder then
+		return out
+	end
+	for _, banner in folder:GetChildren() do
+		local units = {}
+		local unitsFolder = banner:FindFirstChild("Units")
+		if unitsFolder then
+			for index = 1, 8 do
+				local id = valueOf(unitsFolder, "Unit" .. index)
+				if type(id) == "string" and id ~= "" then
+					table.insert(units, id)
+				end
+			end
+		end
+		out[banner.Name] = {
+			name = banner.Name,
+			units = units,
+			price = tonumber(valueOf(banner, "Price")) or 0,
+			currency = tostring(valueOf(banner, "Currency") or "Gems"),
+			max = tonumber(valueOf(banner, "MaxSummon")) or 10,
+		}
+	end
+	return out
+end
+
+-- GivePlayerData("Currencies") -> { Gems, ["Ethereal Coins"], ["Star Shards"], ... } (Gems 100 live)
+function world.currencies(): { [string]: number }?
+	local fn = remote({ "RemoteFunctions", "GivePlayerData" })
+	if not fn then
+		return nil
+	end
+	local ok, answer = guard.call(fn.InvokeServer, fn, "Currencies")
+	return if ok and type(answer) == "table" then answer else nil
+end
+
+-- SummonAnimation:1231 InventoryRemoteFunctions.Summon(bannerName, amount) -> (results, message, _). results is
+-- { ["1"] = { ID = "u004001s0", ... }, ... }; a refusal is nil and a message ("Not enough Gems!"). the game's
+-- own buttons send 1 or up to MaxSummon. NOT live tested: it spends gems
+function world.summon(bannerName: string, amount: number): ({ string }?, string?)
+	local fn = remote({ "RemoteFunctions", "InventoryRemoteFunctions", "Summon" })
+	if not fn then
+		return nil, "no summon remote"
+	end
+	local ok, results, message = guard.call(fn.InvokeServer, fn, bannerName, amount)
+	if not ok then
+		return nil, tostring(results)
+	end
+	if type(results) ~= "table" then
+		return nil, tostring(message or "refused")
+	end
+	local ids = {}
+	for _, unit in results do
+		if type(unit) == "table" and type(unit.ID) == "string" then
+			-- the first 7 characters are the unit, the rest its shiny id
+			table.insert(ids, string.sub(unit.ID, 1, 7))
+		end
+	end
+	return ids, nil
+end
+
+function world.unitName(unitId: string): string
+	local info = world.unitInfo()
+	local unit = info and info[unitId]
+	return if type(unit) == "table" and type(unit.Name) == "string" then unit.Name else unitId
+end
+
+function world.unitRarity(unitId: string): string?
+	local info = world.unitInfo()
+	local unit = info and info[unitId]
+	return if type(unit) == "table" and type(unit.Rarity) == "string" then unit.Rarity else nil
+end
+
+-- every summonable-looking unit id (u + 6 digits) with its name, for pickers
+function world.allUnits(): { { id: string, name: string, rarity: string? } }
+	local info = world.unitInfo()
+	local out = {}
+	if type(info) ~= "table" then
+		return out
+	end
+	for id, unit in info do
+		if type(id) == "string" and string.match(id, "^u%d%d%d%d%d%d$") and type(unit) == "table" then
+			table.insert(out, { id = id, name = tostring(unit.Name or id), rarity = unit.Rarity })
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.name < b.name
+	end)
+	return out
+end
+
+function world.itemName(itemId: string): string
+	local info = module("ItemInfo", { "ModuleScripts", "ItemInfo" })
+	local items = info and info.Items
+	local item = type(items) == "table" and items[itemId]
+	return if type(item) == "table" and type(item.Name) == "string" then item.Name else itemId
 end
 
 -- match state ------------------------------------------------------------------------------------------------
@@ -7007,6 +7350,29 @@ function world.endVote(choice: string): boolean
 		return false
 	end
 	return (guard.callNow(event.FireServer, event, choice))
+end
+
+-- match place remote GetRewardsCollectedData (no client call site was read; asked with no arguments). NOT live
+-- tested: whatever comes back is flattened into reward lines by the webhook
+function world.rewardsCollected(): any?
+	local fn = remote({ "RemoteFunctions", "GetRewardsCollectedData" })
+	if not fn then
+		return nil
+	end
+	local ok, answer = guard.call(fn.InvokeServer, fn)
+	return if ok then answer else nil
+end
+
+-- LootAnimsContext:101 InventoryRemoteEvents.DisplayLootMiddle / DisplayLootSide (loot, extra, style)
+function world.lootEvents(): { RemoteEvent }
+	local out = {}
+	for _, name in { "DisplayLootMiddle", "DisplayLootSide" } do
+		local event = remote({ "RemoteEvents", "InventoryRemoteEvents", name })
+		if event and event:IsA("RemoteEvent") then
+			table.insert(out, event)
+		end
+	end
+	return out
 end
 
 -- EndOfGameContext:32 EndGame.OnClientEvent(won, thereIsANextLevel)
@@ -7344,6 +7710,21 @@ end
 
 -- ui ------------------------------------------------------------------------------------------------------------
 
+---A comparable form of a setting: multi picks change in place, so they are compared by what is picked.
+local function signature(value: any): any
+	if type(value) ~= "table" then
+		return value
+	end
+	local picked = {}
+	for key, on in value do
+		if on then
+			table.insert(picked, tostring(key))
+		end
+	end
+	table.sort(picked)
+	return "{" .. table.concat(picked, "|") .. "}"
+end
+
 ---Make a DeepVein key from the tab, card and the module's own key.
 local function keyFor(tab: string, card: string, key: string): string
 	return (string.gsub(tab .. "_" .. card .. "_" .. key, "[^%w_]", ""))
@@ -7451,8 +7832,25 @@ function sottoro.init(spec: any): any
 				ignored[full] = true
 				Library.settings[full] = nil
 			end
+			local multi = info.Multi == true
 			local choices: { string } = table.clone(info.Values or {})
 			local saved = Library.settings[full]
+			local defaults = info.Default
+			if multi then
+				-- a multi pick is stored as { [choice] = true }, the way DeepVein chips and Obsidian keep it
+				local picked = {}
+				for _, value in (if type(defaults) == "table" then defaults else {}) do
+					picked[value] = true
+				end
+				defaults = picked
+				if type(saved) == "table" then
+					for pick in saved do
+						if not table.find(choices, pick) then
+							table.insert(choices, pick)
+						end
+					end
+				end
+			end
 			-- a saved pick missing from a list built from files or the game is kept, not dropped
 			if type(saved) == "string" and saved ~= "" and not table.find(choices, saved) then
 				table.insert(choices, saved)
@@ -7468,19 +7866,27 @@ function sottoro.init(spec: any): any
 					name = info.Text,
 					key = full,
 					choices = choices,
-					defaults = info.Default,
-					single = true,
+					defaults = defaults,
+					single = not multi,
 				},
 			}, {
 				label = info.Text,
 				columns = if long then 1 else 2,
+				actions = multi,
 				summary = function()
 					local value = Library.settings[full]
+					if type(value) == "table" then
+						local count = 0
+						for _, on in value do
+							count += if on then 1 else 0
+						end
+						return if count == 0 then "None picked" else count .. " picked"
+					end
 					return if type(value) == "string" then value else "None"
 				end,
 			})
 
-			local entry = { key = full, last = Library.settings[full], listeners = {} }
+			local entry = { key = full, last = signature(Library.settings[full]), listeners = {} }
 			table.insert(watchedOptions, entry)
 
 			local control: any = {}
@@ -7735,8 +8141,9 @@ function sottoro.init(spec: any): any
 				end
 				for _, entry in watchedOptions do
 					local value = Library.settings[entry.key]
-					if value ~= entry.last then
-						entry.last = value
+					local mark = signature(value)
+					if mark ~= entry.last then
+						entry.last = mark
 						for _, listener in entry.listeners do
 							task.spawn(protected, "option " .. entry.key, listener, value)
 						end
@@ -7797,6 +8204,892 @@ end
 
 -- Return sottoro module.
 return sottoro
+end
+
+__bundleModules["games/animecrossover/run/webhook"] = function()
+--!strict
+-- the Webhook tab: a Discord message for every stage result (won or lost, stage, difficulty, wave, time, rewards)
+-- and for summon hits. the URL is typed in by the player and kept only in their own settings
+--
+-- rewards are whatever the match sends: the loot pop ups (InventoryRemoteEvents.DisplayLootMiddle / Side) seen
+-- during the run, and GetRewardsCollectedData at the end. their shapes were not seen live, so any unit or item id
+-- found in them is turned into its name and the rest is listed as it came. NOT live tested against Discord
+
+local sottoro = __bundleRequire("sottoro")
+local match = __bundleRequire("games/animecrossover/match")
+local world = __bundleRequire("games/animecrossover/world")
+
+local services = sottoro.services
+
+local webhook = {}
+
+type Deps = {
+	match: match.Match?,
+	notify: (title: string, text: string) -> (),
+}
+
+type Webhook = {
+	-- sends a message when the summon toggle is on
+	summonHit: (title: string, lines: { string }) -> (),
+	destroy: () -> (),
+}
+
+local MAX_LINES = 15
+local GREEN, RED, GOLD = 0x5cd75c, 0xe05a5a, 0xe0c14a
+
+local function requester(): ((any) -> any)?
+	local env: any = getfenv()
+	local syn = env.syn
+	local http = env.http
+	local fn = env.request
+		or env.http_request
+		or (type(syn) == "table" and syn.request)
+		or (type(http) == "table" and http.request)
+	return if type(fn) == "function" then fn else nil
+end
+
+-- names for anything that looks like a game id: units are u + 6 digits (+ shiny id), items i + digits
+local function nameOf(value: any): string
+	local text = tostring(value)
+	local unitId = string.match(text, "^(u%d%d%d%d%d%d)")
+	if unitId then
+		return world.unitName(unitId)
+	end
+	if string.match(text, "^i%d+$") then
+		return world.itemName(text)
+	end
+	return text
+end
+
+-- turns a reward payload of unknown shape into readable lines
+local function flatten(value: any, prefix: string, out: { string }, depth: number)
+	if #out >= MAX_LINES or depth > 4 then
+		return
+	end
+	if type(value) == "table" then
+		for key, inner in value do
+			local keyText = nameOf(key)
+			if type(inner) == "table" then
+				flatten(inner, if prefix == "" then keyText else prefix .. " " .. keyText, out, depth + 1)
+			elseif type(inner) ~= "function" then
+				local line = (if prefix == "" then "" else prefix .. " ") .. keyText .. ": " .. nameOf(inner)
+				table.insert(out, line)
+			end
+			if #out >= MAX_LINES then
+				return
+			end
+		end
+	elseif value ~= nil then
+		table.insert(out, (if prefix == "" then "" else prefix .. ": ") .. nameOf(value))
+	end
+end
+
+local function clock(seconds: number): string
+	local whole = math.max(0, math.floor(seconds))
+	return string.format("%d:%02d", whole // 60, whole % 60)
+end
+
+function webhook.build(box: any, deps: Deps): Webhook
+	local http = services.get("HttpService")
+
+	box:input("url", {
+		Text = "Discord webhook URL",
+		Default = "",
+		Placeholder = "https://discord.com/api/webhooks/...",
+		Finished = false,
+	})
+	box:input("ping", {
+		Text = "Ping this Discord user id (optional)",
+		Default = "",
+		Placeholder = "your user id, for wins and summon hits",
+		Finished = false,
+	})
+	box:toggle("results", { Text = "Send stage results", Default = true })
+	box:toggle("losses", { Text = "Include losses", Default = true })
+	box:toggle("summons", { Text = "Send summon hits", Default = true })
+	local statusLabel = box:label("", true)
+
+	local function send(embed: { [string]: any }, ping: boolean): boolean
+		local url = box.options.url.Value
+		if type(url) ~= "string" or not string.match(url, "^https://") then
+			statusLabel:SetText("Type a webhook URL first")
+			return false
+		end
+		local fn = requester()
+		if not fn then
+			statusLabel:SetText("This executor cannot send web requests")
+			return false
+		end
+		local userId = string.match(tostring(box.options.ping.Value or ""), "%d+")
+		local body = {
+			username = "Anime Crossover Defense",
+			content = if ping and userId then "<@" .. userId .. ">" else nil,
+			embeds = { embed },
+		}
+		local ok, response = pcall(fn, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = http:JSONEncode(body),
+		})
+		local code = ok and type(response) == "table" and tonumber(response.StatusCode) or nil
+		local sent = ok and (code == nil or (code >= 200 and code < 300))
+		statusLabel:SetText(
+			if sent then "Sent " .. os.date("%H:%M:%S") else "Send failed: " .. tostring(code or response)
+		)
+		return sent
+	end
+
+	box:button("Send a test message", function()
+		send({ title = "Test", description = "The webhook works.", color = GOLD }, false)
+	end)
+
+	local connections: { () -> () } = {}
+	local lootConnections: { RBXScriptConnection } = {}
+	-- loot pop ups seen during the current run, flattened as they come
+	local runLoot: { string } = {}
+
+	local currentMatch = deps.match
+	if currentMatch then
+		for _, event in world.lootEvents() do
+			table.insert(
+				lootConnections,
+				event.OnClientEvent:Connect(function(loot: any, extra: any)
+					flatten(loot, "", runLoot, 0)
+					if extra ~= nil and type(extra) ~= "string" then
+						flatten(extra, "", runLoot, 0)
+					end
+				end)
+			)
+		end
+		table.insert(
+			connections,
+			currentMatch:onRun(function()
+				table.clear(runLoot)
+			end)
+		)
+		table.insert(
+			connections,
+			currentMatch:onEnd(function(result: match.Result)
+				if not box.toggles.results.Value or (not result.won and not box.toggles.losses.Value) then
+					return
+				end
+				local matchNow = currentMatch :: match.Match
+				local stageId = world.stageId() or "?"
+				local stage = world.stageById(stageId)
+				local rewards = table.clone(runLoot)
+				local collected = world.rewardsCollected()
+				if collected ~= nil then
+					flatten(collected, "", rewards, 0)
+				end
+				local fields = {
+					{
+						name = "Stage",
+						value = (if stage then stage.name .. " " else "") .. "(" .. stageId .. ")",
+						inline = true,
+					},
+					{ name = "Mode", value = tostring(world.gamemode() or "?"), inline = true },
+					{ name = "Difficulty", value = tostring(world.difficulty() or "?"), inline = true },
+					{
+						name = "Wave",
+						value = world.wave() .. " / " .. (if world.totalWaves() > 0
+							then tostring(world.totalWaves())
+							else "inf"),
+						inline = true,
+					},
+					{ name = "Time", value = clock(matchNow:elapsed()), inline = true },
+					{ name = "Lives left", value = tostring(world.lives()), inline = true },
+				}
+				if #rewards > 0 then
+					table.insert(fields, { name = "Rewards", value = table.concat(rewards, "\n"), inline = false })
+				end
+				send({
+					title = if result.won then "Stage cleared" else "Stage lost",
+					color = if result.won then GREEN else RED,
+					fields = fields,
+					timestamp = DateTime.now():ToIsoDate(),
+				}, result.won)
+			end)
+		)
+	end
+
+	return {
+		summonHit = function(title: string, lines: { string })
+			if box.toggles.summons.Value then
+				send({
+					title = title,
+					description = table.concat(lines, "\n"),
+					color = GOLD,
+					timestamp = DateTime.now():ToIsoDate(),
+				}, true)
+			end
+		end,
+		destroy = function()
+			for _, disconnect in connections do
+				disconnect()
+			end
+			for _, connection in lootConnections do
+				connection:Disconnect()
+			end
+		end,
+	}
+end
+
+return webhook
+end
+
+__bundleModules["games/animecrossover/match"] = function()
+--!strict
+-- what the current run is and how far along it is: the stage, the wave, seconds since wave 1 started and since
+-- the current wave started, and the end of each run. one per match place; nothing here acts
+--
+-- replay and next stage reset the match in place (MatchLifecycleEvent's MatchId attribute rises), so a run is
+-- one MatchId: its clock restarts and onRun listeners fire again. checked live 2026-11-28 on w01s01
+
+local world = __bundleRequire("games/animecrossover/world")
+
+local match = {}
+
+type Result = { won: boolean, hasNext: boolean }
+
+type Match = {
+	stageId: (self: Match) -> string?,
+	-- seconds since wave 1 started, 0 before it
+	elapsed: (self: Match) -> number,
+	waveElapsed: (self: Match) -> number,
+	wave: (self: Match) -> number,
+	started: (self: Match) -> boolean,
+	-- set once EndGame arrives for this run, nil while it is running
+	result: (self: Match) -> Result?,
+	runId: (self: Match) -> number,
+	-- fires with the wave number each time it changes
+	onWave: (self: Match, fn: (wave: number) -> ()) -> () -> (),
+	-- fires with the result when a run ends
+	onEnd: (self: Match, fn: (result: Result) -> ()) -> () -> (),
+	-- fires when a new run starts in place (replay / next stage)
+	onRun: (self: Match, fn: (runId: number) -> ()) -> () -> (),
+	destroy: (self: Match) -> (),
+}
+
+type Fields = {
+	_startedAt: number?,
+	_waveAt: number,
+	_lastWave: number,
+	_runId: number,
+	_result: Result?,
+	_wave: { (wave: number) -> () },
+	_end: { (result: Result) -> () },
+	_run: { (runId: number) -> () },
+	_connections: { RBXScriptConnection },
+	_poll: any,
+}
+
+local Match = {}
+Match.__index = Match
+
+type Impl = typeof(setmetatable({} :: Fields, Match))
+
+local POLL = 0.2
+
+local function fire(list: { any }, ...: any)
+	for _, fn in table.clone(list) do
+		task.spawn(pcall, fn, ...)
+	end
+end
+
+local function remove(list: { any }, fn: any): () -> ()
+	return function()
+		local index = table.find(list, fn)
+		if index then
+			table.remove(list, index)
+		end
+	end
+end
+
+function match.new(): Match
+	local wave = world.wave()
+	local self: Fields = {
+		-- loaded mid-run: the clock starts now, which is as close as the client can know
+		_startedAt = if wave > 0 then os.clock() else nil,
+		_waveAt = os.clock(),
+		_lastWave = wave,
+		_runId = world.matchId(),
+		_result = nil,
+		_wave = {},
+		_end = {},
+		_run = {},
+		_connections = {},
+		_poll = nil,
+	}
+	local impl = setmetatable(self, Match) :: Impl
+
+	local endEvent = world.endGameEvent()
+	if endEvent then
+		table.insert(
+			self._connections,
+			endEvent.OnClientEvent:Connect(function(won: any, hasNext: any)
+				local result: Result = { won = won == true, hasNext = hasNext == true }
+				self._result = result
+				fire(self._end, result)
+			end)
+		)
+	end
+
+	self._poll = task.spawn(function()
+		while true do
+			local runId = world.matchId()
+			if runId ~= self._runId then
+				self._runId = runId
+				self._result = nil
+				self._startedAt = nil
+				self._lastWave = 0
+				self._waveAt = os.clock()
+				fire(self._run, runId)
+			end
+			local now = world.wave()
+			if now ~= self._lastWave then
+				self._lastWave = now
+				self._waveAt = os.clock()
+				if now >= 1 and self._startedAt == nil then
+					self._startedAt = os.clock()
+				end
+				fire(self._wave, now)
+			end
+			task.wait(POLL)
+		end
+	end)
+
+	return (impl :: any) :: Match
+end
+
+function Match.stageId(_self: Impl): string?
+	return world.stageId()
+end
+
+function Match.elapsed(self: Impl): number
+	return if self._startedAt then os.clock() - self._startedAt else 0
+end
+
+function Match.waveElapsed(self: Impl): number
+	return os.clock() - self._waveAt
+end
+
+function Match.wave(self: Impl): number
+	return self._lastWave
+end
+
+function Match.started(self: Impl): boolean
+	return self._lastWave >= 1
+end
+
+function Match.result(self: Impl): Result?
+	return self._result
+end
+
+function Match.runId(self: Impl): number
+	return self._runId
+end
+
+function Match.onWave(self: Impl, fn: (wave: number) -> ()): () -> ()
+	table.insert(self._wave, fn)
+	return remove(self._wave, fn)
+end
+
+function Match.onEnd(self: Impl, fn: (result: Result) -> ()): () -> ()
+	table.insert(self._end, fn)
+	return remove(self._end, fn)
+end
+
+function Match.onRun(self: Impl, fn: (runId: number) -> ()): () -> ()
+	table.insert(self._run, fn)
+	return remove(self._run, fn)
+end
+
+function Match.destroy(self: Impl)
+	for _, connection in self._connections do
+		connection:Disconnect()
+	end
+	table.clear(self._connections)
+	if self._poll and coroutine.status(self._poll) ~= "dead" then
+		pcall(task.cancel, self._poll)
+	end
+	table.clear(self._wave)
+	table.clear(self._end)
+	table.clear(self._run)
+end
+
+return match
+end
+
+__bundleModules["games/animecrossover/lobby/summon"] = function()
+--!strict
+-- the Summon tab: auto summon on a banner, stop when a wanted unit is pulled, and in a match, go back to the lobby
+-- at the end of a run when a wanted unit is on the banner, so it can be summoned
+--
+-- the banner rotates every hour. each rotation (its banner name plus its units) is remembered in
+-- <folder>/summon.json once it is finished with (a wanted unit pulled, out of gems or at the cap), so a farm is
+-- not pulled back to the lobby again for a rotation already summoned on
+--
+-- NOT live tested: summoning spends gems, and the test account had 100 (one pull). the call shape is the game's
+-- own summon button (world.summon)
+
+local sottoro = __bundleRequire("sottoro")
+local rules = __bundleRequire("games/animecrossover/rules")
+local world = __bundleRequire("games/animecrossover/world")
+
+local await = sottoro.await
+local services = sottoro.services
+
+local summon = {}
+
+type Deps = {
+	jobs: any,
+	notify: (title: string, text: string) -> (),
+	ready: (fn: () -> ()) -> (),
+	folder: string,
+	-- a summon hit for the webhook: title and lines
+	alert: ((title: string, lines: { string }) -> ())?,
+}
+
+type Summon = {
+	-- true while it is summoning, so auto join waits
+	busy: () -> boolean,
+	-- true when the run should end in the lobby: a wanted unit is on the banner and its rotation is not done
+	wantsLobby: () -> boolean,
+	destroy: () -> (),
+}
+
+local JOB = "animecrossover/lobby/summon"
+local BANNERS: { [string]: string } = { Standard = "Banner1", Ethereal = "EtherealBanner" }
+local BANNER_NAMES = { "Standard", "Ethereal" }
+-- seconds between summon calls, like a player pressing the button again after the animation
+local SUMMON_GAP = 1.5
+local REFRESH = 5
+
+function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps): Summon
+	local run, wanted, bannerBox = boxes.run, boxes.wanted, boxes.banner
+	local store = sottoro.files.detect()
+	local http = services.get("HttpService")
+	local statePath = deps.folder .. "/summon.json"
+
+	-- rotation key -> { done = summons made, finished = true once it is over }
+	local rotations: { [string]: { done: number, finished: boolean? } } = {}
+	if store then
+		local text = store.read(statePath)
+		if text then
+			local ok, value = pcall(http.JSONDecode, http, text)
+			if ok and type(value) == "table" then
+				rotations = value
+			end
+		end
+	end
+	local function saveRotations()
+		if store then
+			-- keep only the last few rotations
+			local count = 0
+			for _ in rotations do
+				count += 1
+			end
+			if count > 50 then
+				rotations = {}
+			end
+			store.write(statePath, http:JSONEncode(rotations))
+		end
+	end
+
+	local unitLabels: { string } = {}
+	local idByLabel: { [string]: string } = {}
+	for _, unit in world.allUnits() do
+		local label = string.format("%s (%s)", unit.name, unit.rarity or "?")
+		if idByLabel[label] then
+			label = label .. " " .. unit.id
+		end
+		table.insert(unitLabels, label)
+		idByLabel[label] = unit.id
+	end
+
+	run:toggle("enabled", {
+		Text = "Auto summon",
+		Default = false,
+		Tooltip = "In the lobby: summons on the banner below until a wanted unit comes, the cap or the reserve",
+	})
+	run:dropdown("banner", { Text = "Banner", Values = BANNER_NAMES, Default = "Standard" })
+	run:dropdown("batch", {
+		Text = "Per summon",
+		Values = { "1", "10" },
+		Default = "10",
+		Tooltip = "Summons per call, like the 1x and 10x buttons",
+	})
+	run:toggle("onlyWanted", {
+		Text = "Only when a wanted unit is on the banner",
+		Default = true,
+	})
+	run:toggle("stopOnHit", { Text = "Stop when a wanted unit is pulled", Default = true })
+	run:slider("reserve", {
+		Text = "Keep at least",
+		Default = 0,
+		Min = 0,
+		Max = 100000,
+		Rounding = 0,
+		Tooltip = "Gems (or Ethereal Coins) never spent",
+	})
+	run:slider("cap", {
+		Text = "Max summons per banner rotation (0 = no cap)",
+		Default = 100,
+		Min = 0,
+		Max = 2000,
+		Rounding = 0,
+	})
+	local statusLabel = run:label(if world.isLobby() then "Idle" else "In a match: summons run in the lobby", true)
+
+	wanted:dropdown("units", {
+		Text = "Wanted units",
+		Values = unitLabels,
+		Multi = true,
+		Default = {},
+		Tooltip = "Units worth summoning for. Pick from every unit in the game",
+	})
+	wanted:toggle("lobby", {
+		Text = "Go back to the lobby for them",
+		Default = false,
+		Tooltip = "In a match: when a run ends and a wanted unit is on the banner, go to the lobby to summon it",
+	})
+
+	local bannerLabel = bannerBox:label("Reading the banner...", true)
+
+	local function wantedSet(): { [string]: boolean }
+		local out: { [string]: boolean } = {}
+		local value = wanted.options.units.Value
+		if type(value) == "table" then
+			for label, on in value do
+				local id = idByLabel[label]
+				if on and id then
+					out[id] = true
+				end
+			end
+		end
+		return out
+	end
+
+	local function currentBanner(): world.Banner?
+		local banners = world.banners()
+		return banners[BANNERS[run.options.banner.Value or "Standard"] or "Banner1"]
+	end
+
+	local function rotationOf(banner: world.Banner): string
+		return rules.bannerKey(banner.name, banner.units)
+	end
+
+	local function refreshBanner()
+		local banner = currentBanner()
+		if not banner then
+			bannerLabel:SetText("No banner found")
+			return
+		end
+		local want = wantedSet()
+		local lines = {}
+		for _, id in banner.units do
+			table.insert(
+				lines,
+				(if want[id] then "* " else "  ")
+					.. world.unitName(id)
+					.. " ("
+					.. tostring(world.unitRarity(id) or "?")
+					.. ")"
+			)
+		end
+		local rotation = rotations[rotationOf(banner)]
+		table.insert(
+			lines,
+			string.format(
+				"%d %s a summon, changes every hour%s",
+				banner.price,
+				banner.currency,
+				if rotation
+					then string.format(
+						"\nThis rotation: %d summoned%s",
+						rotation.done,
+						if rotation.finished then ", done" else ""
+					)
+					else ""
+			)
+		)
+		bannerLabel:SetText(table.concat(lines, "\n"))
+	end
+
+	local function finish(banner: world.Banner, why: string)
+		local key = rotationOf(banner)
+		local rotation = rotations[key] or { done = 0 }
+		rotation.finished = true
+		rotations[key] = rotation
+		saveRotations()
+		statusLabel:SetText("Done with this banner: " .. why)
+	end
+
+	local function off(): boolean
+		return not run.toggles.enabled.Value or not world.isLobby()
+	end
+
+	local function summonLoop()
+		while not off() do
+			local banner = currentBanner()
+			if not banner then
+				statusLabel:SetText("No banner found")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			local want = wantedSet()
+			local onBanner = rules.wantedOn(banner.units, want)
+			local key = rotationOf(banner)
+			local rotation = rotations[key] or { done = 0 }
+			if run.toggles.onlyWanted.Value and #onBanner == 0 then
+				statusLabel:SetText("Waiting for a wanted unit on the banner")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			if rotation.finished then
+				statusLabel:SetText("This rotation is done; waiting for the next banner")
+				await.seconds(REFRESH, { abort = off })
+				continue
+			end
+			local currencies = world.currencies()
+			local have = currencies and tonumber(currencies[banner.currency]) or 0
+			local amount, why = rules.nextSummon({
+				have = have,
+				price = banner.price,
+				batch = if run.options.batch.Value == "1" then 1 else banner.max,
+				reserve = run.options.reserve.Value,
+				done = rotation.done,
+				cap = run.options.cap.Value,
+			})
+			if amount < 1 then
+				finish(banner, tostring(why) .. " (" .. math.floor(have) .. " " .. banner.currency .. ")")
+				continue
+			end
+			statusLabel:SetText(string.format("Summoning %d (%d %s)", amount, math.floor(have), banner.currency))
+			local pulled, problem = world.summon(banner.name, amount)
+			if not pulled then
+				statusLabel:SetText("The game refused: " .. tostring(problem))
+				deps.notify("Summon", tostring(problem))
+				finish(banner, tostring(problem))
+				continue
+			end
+			rotation.done += #pulled
+			rotations[key] = rotation
+			saveRotations()
+			local hits = {}
+			for _, id in pulled do
+				if want[id] then
+					table.insert(hits, world.unitName(id))
+				end
+			end
+			if #hits > 0 then
+				local text = "Pulled " .. table.concat(hits, ", ")
+				deps.notify("Summon hit", text)
+				if deps.alert then
+					local names = {}
+					for _, id in pulled do
+						table.insert(names, world.unitName(id))
+					end
+					deps.alert("Summon hit", { text, "All: " .. table.concat(names, ", ") })
+				end
+				if run.toggles.stopOnHit.Value then
+					finish(banner, text)
+					continue
+				end
+			end
+			refreshBanner()
+			await.seconds(SUMMON_GAP, { abort = off })
+		end
+	end
+
+	local function start()
+		if run.toggles.enabled.Value and world.isLobby() then
+			deps.jobs:run(JOB, summonLoop)
+		end
+	end
+
+	run.toggles.enabled:OnChanged(function()
+		if run.toggles.enabled.Value then
+			start()
+		else
+			deps.jobs:cancel(JOB)
+			statusLabel:SetText("Idle")
+		end
+	end)
+	wanted.options.units:OnChanged(refreshBanner)
+	run.options.banner:OnChanged(refreshBanner)
+
+	local refresher = task.spawn(function()
+		while true do
+			pcall(refreshBanner)
+			task.wait(REFRESH)
+		end
+	end)
+	deps.ready(start)
+
+	return {
+		busy = function(): boolean
+			if not run.toggles.enabled.Value or not world.isLobby() then
+				return false
+			end
+			-- holds the lobby while there is a rotation to summon on
+			local banner = currentBanner()
+			if not banner then
+				return false
+			end
+			local rotation = rotations[rotationOf(banner)]
+			if rotation and rotation.finished then
+				return false
+			end
+			return not run.toggles.onlyWanted.Value or #rules.wantedOn(banner.units, wantedSet()) > 0
+		end,
+		wantsLobby = function(): boolean
+			if not wanted.toggles.lobby.Value then
+				return false
+			end
+			local banner = currentBanner()
+			if not banner or #rules.wantedOn(banner.units, wantedSet()) == 0 then
+				return false
+			end
+			local rotation = rotations[rotationOf(banner)]
+			return not (rotation and rotation.finished)
+		end,
+		destroy = function()
+			deps.jobs:cancel(JOB)
+			if coroutine.status(refresher) ~= "dead" then
+				pcall(task.cancel, refresher)
+			end
+		end,
+	}
+end
+
+return summon
+end
+
+__bundleModules["games/animecrossover/rules"] = function()
+--!strict
+-- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
+
+local rules = {}
+
+type StageView = { id: string, infinite: boolean }
+
+-- index of a difficulty in the game's order, 0 for none / unknown
+function rules.difficultyIndex(order: { string }, name: string?): number
+	if not name then
+		return 0
+	end
+	return table.find(order, name) or 0
+end
+
+-- story progression: the first stage (in play order) not yet cleared on a difficulty, walking difficulties
+-- from Normal up to `upTo`. cleared[stageId] is the highest difficulty cleared there. infinite stages are
+-- never picked. nil when everything up to `upTo` is cleared
+function rules.nextStory(
+	stages: { StageView },
+	cleared: { [string]: string },
+	order: { string },
+	upTo: string
+): (StageView?, string?)
+	local limit = rules.difficultyIndex(order, upTo)
+	for index = 1, limit do
+		local difficulty = order[index]
+		for _, stage in stages do
+			if not stage.infinite and rules.difficultyIndex(order, cleared[stage.id]) < index then
+				return stage, difficulty
+			end
+		end
+	end
+	return nil, nil
+end
+
+-- the game unlocks one difficulty past the highest cleared (StageInfo.is_difficulty_unlocked)
+function rules.difficultyUnlocked(order: { string }, cleared: string?, wanted: string): boolean
+	local index = rules.difficultyIndex(order, wanted)
+	return index > 0 and index <= rules.difficultyIndex(order, cleared) + 1
+end
+
+-- what to send when a run ends, in order: the first the game accepts wins. "next" only after a win with a
+-- next level (the game hides the button otherwise)
+type EndPrefs = { action: string, won: boolean, hasNext: boolean }
+
+function rules.endChoice(prefs: EndPrefs): string?
+	if prefs.action == "Next stage" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "replay"
+	elseif prefs.action == "Replay" then
+		return "replay"
+	elseif prefs.action == "Lobby" then
+		return "backToLobby"
+	elseif prefs.action == "Next stage, lobby when none" then
+		if prefs.won and prefs.hasNext then
+			return "nextLevel"
+		end
+		return "backToLobby"
+	end
+	return nil
+end
+
+rules.END_ACTIONS = { "Next stage", "Next stage, lobby when none", "Replay", "Lobby" }
+
+-- the wanted units a banner shows right now, in banner order
+function rules.wantedOn(bannerUnits: { string }, wanted: { [string]: boolean }): { string }
+	local out = {}
+	for _, id in bannerUnits do
+		if wanted[id] then
+			table.insert(out, id)
+		end
+	end
+	return out
+end
+
+-- a banner rotation, as one string: the same units mean the same rotation
+function rules.bannerKey(bannerName: string, bannerUnits: { string }): string
+	return bannerName .. ":" .. table.concat(bannerUnits, ",")
+end
+
+type SummonPlan = {
+	have: number,
+	price: number,
+	-- summons per call, 1 or the banner's MaxSummon
+	batch: number,
+	-- currency kept back
+	reserve: number,
+	-- summons made this rotation and the cap for one rotation (0 = no cap)
+	done: number,
+	cap: number,
+}
+
+-- how many to summon in the next call, or 0 and why not
+function rules.nextSummon(plan: SummonPlan): (number, string?)
+	if plan.price <= 0 then
+		return 0, "unknown price"
+	end
+	local left = if plan.cap > 0 then plan.cap - plan.done else math.huge
+	if left <= 0 then
+		return 0, "summon cap reached for this banner"
+	end
+	local affordable = math.floor((plan.have - plan.reserve) / plan.price)
+	if affordable < 1 then
+		return 0, "not enough to summon"
+	end
+	local amount = math.min(plan.batch, affordable, left)
+	-- the game's buttons send 1 or a full batch: a short batch is sent as singles
+	if amount < plan.batch then
+		amount = 1
+	end
+	return amount, nil
+end
+
+-- skip votes stop at the wave limit; 0 = no limit
+function rules.shouldSkip(wave: number, skipUntil: number): boolean
+	return skipUntil <= 0 or wave < skipUntil
+end
+
+return rules
 end
 
 __bundleModules["games/animecrossover/macro/panel"] = function()
@@ -8146,7 +9439,16 @@ function panel.build(deps: Deps): Panel
 		if not lib then
 			return nil, nil
 		end
-		local name, why = lib:pick(world.stageId(), "story")
+		-- this rift map, then the stage (a rift map with no macro of its own falls back to one bound to the whole
+		-- rift), then the default
+		local levels = lib:bindings().levels
+		for _, key in { world.bindingKey(), world.stageId() } do
+			local bound = key and levels[key]
+			if bound and lib:exists(bound) then
+				return bound, "stage " .. key
+			end
+		end
+		local name, why = lib:pick(nil, nil)
 		if name then
 			return name, why
 		end
@@ -8282,19 +9584,37 @@ function panel.build(deps: Deps): Panel
 	local stageLabels: { string } = {}
 	local stageIdOf: { [string]: string } = {}
 	local labelOf: { [string]: string } = {}
+	-- story first in play order, then every other mode's stages, then one entry per challenge rift map: the rift
+	-- always reports c01s01 but lands on a random map, so its macros are bound per map
+	local function addStage(label: string, key: string)
+		if labelOf[key] then
+			return
+		end
+		table.insert(stageLabels, label)
+		stageIdOf[label] = key
+		labelOf[key] = label
+	end
 	for _, stage in world.storyStages() do
-		local label = string.format(
-			"%s %s: %s (%s)",
-			stage.worldName,
-			if stage.infinite then "Infinite" else tostring(stage.number),
-			stage.name,
+		addStage(
+			string.format(
+				"%s %s: %s (%s)",
+				stage.worldName,
+				if stage.infinite then "Infinite" else tostring(stage.number),
+				stage.name,
+				stage.id
+			),
 			stage.id
 		)
-		table.insert(stageLabels, label)
-		stageIdOf[label] = stage.id
-		labelOf[stage.id] = label
 	end
-	local here = world.stageId()
+	for _, stage in world.allStages() do
+		if stage.kind ~= "Story" and stage.kind ~= "Infinity" and stage.kind ~= "ChallengeRift" then
+			addStage(string.format("%s: %s (%s)", stage.kind, stage.name, stage.id), stage.id)
+		end
+	end
+	for _, map in world.RIFT_MAPS do
+		addStage("Challenge Rift on " .. map, world.RIFT_STAGE .. "@" .. map)
+	end
+	local here = world.bindingKey()
 	local bindingsLabel: any
 	local syncing = false
 
@@ -9325,189 +10645,6 @@ end
 return player
 end
 
-__bundleModules["games/animecrossover/match"] = function()
---!strict
--- what the current run is and how far along it is: the stage, the wave, seconds since wave 1 started and since
--- the current wave started, and the end of each run. one per match place; nothing here acts
---
--- replay and next stage reset the match in place (MatchLifecycleEvent's MatchId attribute rises), so a run is
--- one MatchId: its clock restarts and onRun listeners fire again. checked live 2026-11-28 on w01s01
-
-local world = __bundleRequire("games/animecrossover/world")
-
-local match = {}
-
-type Result = { won: boolean, hasNext: boolean }
-
-type Match = {
-	stageId: (self: Match) -> string?,
-	-- seconds since wave 1 started, 0 before it
-	elapsed: (self: Match) -> number,
-	waveElapsed: (self: Match) -> number,
-	wave: (self: Match) -> number,
-	started: (self: Match) -> boolean,
-	-- set once EndGame arrives for this run, nil while it is running
-	result: (self: Match) -> Result?,
-	runId: (self: Match) -> number,
-	-- fires with the wave number each time it changes
-	onWave: (self: Match, fn: (wave: number) -> ()) -> () -> (),
-	-- fires with the result when a run ends
-	onEnd: (self: Match, fn: (result: Result) -> ()) -> () -> (),
-	-- fires when a new run starts in place (replay / next stage)
-	onRun: (self: Match, fn: (runId: number) -> ()) -> () -> (),
-	destroy: (self: Match) -> (),
-}
-
-type Fields = {
-	_startedAt: number?,
-	_waveAt: number,
-	_lastWave: number,
-	_runId: number,
-	_result: Result?,
-	_wave: { (wave: number) -> () },
-	_end: { (result: Result) -> () },
-	_run: { (runId: number) -> () },
-	_connections: { RBXScriptConnection },
-	_poll: any,
-}
-
-local Match = {}
-Match.__index = Match
-
-type Impl = typeof(setmetatable({} :: Fields, Match))
-
-local POLL = 0.2
-
-local function fire(list: { any }, ...: any)
-	for _, fn in table.clone(list) do
-		task.spawn(pcall, fn, ...)
-	end
-end
-
-local function remove(list: { any }, fn: any): () -> ()
-	return function()
-		local index = table.find(list, fn)
-		if index then
-			table.remove(list, index)
-		end
-	end
-end
-
-function match.new(): Match
-	local wave = world.wave()
-	local self: Fields = {
-		-- loaded mid-run: the clock starts now, which is as close as the client can know
-		_startedAt = if wave > 0 then os.clock() else nil,
-		_waveAt = os.clock(),
-		_lastWave = wave,
-		_runId = world.matchId(),
-		_result = nil,
-		_wave = {},
-		_end = {},
-		_run = {},
-		_connections = {},
-		_poll = nil,
-	}
-	local impl = setmetatable(self, Match) :: Impl
-
-	local endEvent = world.endGameEvent()
-	if endEvent then
-		table.insert(
-			self._connections,
-			endEvent.OnClientEvent:Connect(function(won: any, hasNext: any)
-				local result: Result = { won = won == true, hasNext = hasNext == true }
-				self._result = result
-				fire(self._end, result)
-			end)
-		)
-	end
-
-	self._poll = task.spawn(function()
-		while true do
-			local runId = world.matchId()
-			if runId ~= self._runId then
-				self._runId = runId
-				self._result = nil
-				self._startedAt = nil
-				self._lastWave = 0
-				self._waveAt = os.clock()
-				fire(self._run, runId)
-			end
-			local now = world.wave()
-			if now ~= self._lastWave then
-				self._lastWave = now
-				self._waveAt = os.clock()
-				if now >= 1 and self._startedAt == nil then
-					self._startedAt = os.clock()
-				end
-				fire(self._wave, now)
-			end
-			task.wait(POLL)
-		end
-	end)
-
-	return (impl :: any) :: Match
-end
-
-function Match.stageId(_self: Impl): string?
-	return world.stageId()
-end
-
-function Match.elapsed(self: Impl): number
-	return if self._startedAt then os.clock() - self._startedAt else 0
-end
-
-function Match.waveElapsed(self: Impl): number
-	return os.clock() - self._waveAt
-end
-
-function Match.wave(self: Impl): number
-	return self._lastWave
-end
-
-function Match.started(self: Impl): boolean
-	return self._lastWave >= 1
-end
-
-function Match.result(self: Impl): Result?
-	return self._result
-end
-
-function Match.runId(self: Impl): number
-	return self._runId
-end
-
-function Match.onWave(self: Impl, fn: (wave: number) -> ()): () -> ()
-	table.insert(self._wave, fn)
-	return remove(self._wave, fn)
-end
-
-function Match.onEnd(self: Impl, fn: (result: Result) -> ()): () -> ()
-	table.insert(self._end, fn)
-	return remove(self._end, fn)
-end
-
-function Match.onRun(self: Impl, fn: (runId: number) -> ()): () -> ()
-	table.insert(self._run, fn)
-	return remove(self._run, fn)
-end
-
-function Match.destroy(self: Impl)
-	for _, connection in self._connections do
-		connection:Disconnect()
-	end
-	table.clear(self._connections)
-	if self._poll and coroutine.status(self._poll) ~= "dead" then
-		pcall(task.cancel, self._poll)
-	end
-	table.clear(self._wave)
-	table.clear(self._end)
-	table.clear(self._run)
-end
-
-return match
-end
-
 __bundleModules["games/animecrossover/macro/live"] = function()
 --!strict
 -- the macro player's World over the real game, and the recorder's eyes. checked live 2026-11-28 on w01s01:
@@ -10024,12 +11161,12 @@ end
 
 __bundleModules["games/animecrossover/lobby/joiner"] = function()
 --!strict
--- the Join tab: auto join a story stage from the lobby, either a picked stage and difficulty or story
--- progression (the first stage not cleared yet, Normal first, up to a chosen difficulty)
+-- the Join tab: auto join from the lobby. story (progression or a picked stage, infinite stages included), raids,
+-- elemental caverns, the challenge rift, daily / weekly challenges, the chaos boss and the infinity leaderboard
 --
--- the join is the game's own room flow, sped up: the character is put on a free story room's HitBox instead of
--- walking there, then SelectStage and StartTeleport go out as the room's buttons send them. verified live
--- 2026-11-28 on w01s01 Normal (world.luau has the details)
+-- room modes are the game's room flow sped up: the character is put on a free room's HitBox instead of walking
+-- there, then the room's pick and start buttons are sent. story is verified live 2026-11-28 on w01s01 Normal; every
+-- other mode is mapped from the client but NOT live tested (the test account was under their level gates)
 
 local sottoro = __bundleRequire("sottoro")
 local rules = __bundleRequire("games/animecrossover/rules")
@@ -10043,6 +11180,8 @@ type Deps = {
 	jobs: any,
 	notify: (title: string, text: string) -> (),
 	ready: (fn: () -> ()) -> (),
+	-- true while another lobby feature (auto summon) needs the lobby; joining waits
+	busy: (() -> boolean)?,
 }
 
 local JOB = "animecrossover/lobby/join"
@@ -10053,22 +11192,53 @@ local RETRY = 8
 local ROOM_WAIT = 4
 local TELEPORT_WAIT = 25
 
-local MODES = { "Story progression", "Pick a stage" }
+local MODES = {
+	"Story progression",
+	"Story stage",
+	"Raid",
+	"Elemental Caverns",
+	"Challenge Rift",
+	"Daily Challenge",
+	"Weekly Challenge",
+	"Chaos Boss",
+	"Infinity Leaderboard",
+}
+
+-- the level each mode needs (PlayerLevelRequirements), checked before trying
+local GATE: { [string]: string } = {
+	Raid = "Raid",
+	["Elemental Caverns"] = "ElementalCaverns",
+	["Challenge Rift"] = "ChallengeRift",
+	["Daily Challenge"] = "DailyChallenge",
+	["Weekly Challenge"] = "DailyChallenge",
+}
 
 function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy: () -> () }
 	local join, status = boxes.join, boxes.status
+	local inLobby = world.isLobby()
 
-	local stages = if world.isLobby() then world.storyStages() else {}
+	local stages = if inLobby then world.storyStages() else {}
 	local labels: { string } = {}
 	local byLabel: { [string]: world.Stage } = {}
 	for _, stage in stages do
-		if not stage.infinite then
-			local label = string.format("%s %d: %s", stage.worldName, stage.number, stage.name)
-			table.insert(labels, label)
-			byLabel[label] = stage
-		end
+		local label = string.format(
+			"%s %s: %s",
+			stage.worldName,
+			if stage.infinite then "Infinite" else tostring(stage.number),
+			stage.name
+		)
+		table.insert(labels, label)
+		byLabel[label] = stage
 	end
 	local difficulties = world.difficulties()
+
+	local raidLabels: { string } = {}
+	local raidByLabel: { [string]: string } = {}
+	for _, raid in if inLobby then world.raids() else {} do
+		local label = raid.name .. " (" .. raid.id .. ")"
+		table.insert(raidLabels, label)
+		raidByLabel[label] = raid.id
+	end
 
 	join:toggle("enabled", {
 		Text = "Auto join",
@@ -10082,60 +11252,81 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 		Tooltip = "Story progression plays the first stage you have not cleared, Normal everywhere first",
 	})
 	join:dropdown("upTo", {
-		Text = "Clear up to",
+		Text = "Story: clear up to",
 		Values = difficulties,
 		Default = "Normal",
 		Tooltip = "Story progression: the highest difficulty to clear every stage on",
 	})
 	join:dropdown("stage", {
-		Text = "Stage",
+		Text = "Story stage",
 		Values = labels,
 		Default = labels[1],
 		AllowNull = true,
-		Tooltip = "Pick a stage: the stage to join every time",
+		Tooltip = "Story stage: the stage to join every time, infinite stages included",
 	})
 	join:dropdown("difficulty", {
-		Text = "Difficulty",
+		Text = "Story difficulty",
 		Values = difficulties,
 		Default = "Normal",
-		Tooltip = "Pick a stage: its difficulty. Locked ones are refused by the game",
+		Tooltip = "Story stage: its difficulty. Locked ones are refused by the game",
 	})
-	local statusLabel = status:label(if world.isLobby() then "Idle" else "In a match", true)
+	join:dropdown("raid", {
+		Text = "Raid",
+		Values = raidLabels,
+		Default = raidLabels[1],
+		AllowNull = true,
+		Tooltip = "Raid: which raid. Raids need level 20 and only run while the game has them open",
+	})
+	join:dropdown("raidDifficulty", {
+		Text = "Raid difficulty",
+		Values = if inLobby then world.raidDifficulties() else { "Normal" },
+		Default = "Normal",
+	})
+	local elements = if inLobby then world.cavernElements() else {}
+	join:dropdown("element", {
+		Text = "Cavern element",
+		Values = elements,
+		Default = elements[1],
+		AllowNull = true,
+		Tooltip = "Elemental Caverns: the element. Needs level 10",
+	})
+	join:dropdown("cavernDifficulty", {
+		Text = "Cavern difficulty",
+		Values = if inLobby then world.cavernDifficulties() else { "Normal" },
+		Default = "Normal",
+	})
+	join:slider("riftFloor", {
+		Text = "Rift floor (0 = highest reached)",
+		Default = 0,
+		Min = 0,
+		Max = 100,
+		Rounding = 0,
+		Tooltip = "Challenge Rift: the floor to enter. 0 plays the highest floor you have reached",
+	})
+	local statusLabel = status:label(if inLobby then "Idle" else "In a match", true)
 
 	local function off(): boolean
 		return not join.toggles.enabled.Value or not world.isLobby()
 	end
 
-	local function choose(): (world.Stage?, string?, string?)
-		if join.options.mode.Value == "Pick a stage" then
-			local stage = byLabel[join.options.stage.Value or ""]
-			if not stage then
-				return nil, nil, "pick a stage"
-			end
-			return stage, join.options.difficulty.Value or "Normal", nil
-		end
-		local cleared = world.storyCleared()
-		if not cleared then
-			return nil, nil, "could not read your clears"
-		end
-		local views = {}
-		for _, stage in stages do
-			table.insert(views, stage)
-		end
-		local picked, difficulty =
-			rules.nextStory(views :: any, cleared, difficulties, join.options.upTo.Value or "Normal")
-		if not picked then
-			return nil, nil, "every stage is cleared up to " .. tostring(join.options.upTo.Value)
-		end
-		return picked :: any, difficulty, nil
+	-- after a start, the teleport takes this script with it: still here after the wait means it did not go
+	local function waitForTeleport(): boolean
+		await.seconds(TELEPORT_WAIT, { abort = off })
+		return off()
 	end
 
-	-- one attempt at the room flow; false and why when a step did not happen
-	local function attempt(stage: world.Stage, difficulty: string): (boolean, string?)
+	-- the room flow for every room mode: stand on a free room, send the pick, wait for the room to show it, start
+	local function roomJoin(
+		hubName: string,
+		folderName: string,
+		pick: () -> (),
+		picked: (room: Instance) -> boolean,
+		what: string
+	): (boolean, string?)
 		if world.chamber() == nil then
-			local room = world.freeStoryRoom()
+			local room = world.freeRoom(hubName, folderName)
 			if not room then
-				return false, "no free story room"
+				return false, "no free room"
 			end
 			world.enterRoom(room)
 			local entered = await.when(function()
@@ -10151,24 +11342,135 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 			end
 		end
 		local room = world.chamber() :: Instance
-		world.selectStage(stage, difficulty)
-		local picked = await.when(function()
-			local code, stageId = world.roomStatus(room)
-			return code == 2 and stageId == stage.id
+		pick()
+		local ok = await.when(function()
+			return picked(room)
 		end, ROOM_WAIT, { abort = off })
-		if not picked then
+		if not ok then
 			world.exitRoom()
-			return false, stage.id .. " " .. difficulty .. " was not accepted (locked?)"
+			return false, what .. " was not accepted (locked?)"
 		end
-		statusLabel:SetText("Starting " .. stage.name .. " (" .. stage.id .. ") on " .. difficulty)
+		statusLabel:SetText("Starting " .. what)
 		world.startTeleport()
-		-- a teleport takes this script with it; still here after the wait means it did not start
-		await.seconds(TELEPORT_WAIT, { abort = off })
-		if off() then
+		if waitForTeleport() then
 			return true, nil
 		end
 		world.exitRoom()
 		return false, "the teleport did not start"
+	end
+
+	local function statusIs(code: number): (room: Instance) -> boolean
+		return function(room: Instance): boolean
+			return (world.roomStatus(room)) == code
+		end
+	end
+
+	local function joinStory(stage: world.Stage, difficulty: string): (boolean, string?)
+		return roomJoin("TeleportRoomStory", "Story", function()
+			world.selectStage(stage, difficulty)
+		end, function(room: Instance): boolean
+			local code, stageId = world.roomStatus(room)
+			return code == 2 and stageId == stage.id
+		end, stage.name .. " (" .. stage.id .. ") on " .. difficulty)
+	end
+
+	local function chooseStory(): (world.Stage?, string?, string?)
+		if join.options.mode.Value == "Story stage" then
+			local stage = byLabel[join.options.stage.Value or ""]
+			if not stage then
+				return nil, nil, "pick a story stage"
+			end
+			return stage, join.options.difficulty.Value or "Normal", nil
+		end
+		local cleared = world.storyCleared()
+		if not cleared then
+			return nil, nil, "could not read your clears"
+		end
+		local picked, difficulty =
+			rules.nextStory(stages :: any, cleared, difficulties, join.options.upTo.Value or "Normal")
+		if not picked then
+			return nil, nil, "every stage is cleared up to " .. tostring(join.options.upTo.Value)
+		end
+		return picked :: any, difficulty, nil
+	end
+
+	-- one attempt at the picked mode; false and why when it did not go
+	local function attempt(mode: string): (boolean, string?)
+		local gate = GATE[mode]
+		local need = gate and world.LEVEL_GATES[gate]
+		local level = world.playerLevel()
+		if need and level > 0 and level < need then
+			return false, mode .. " needs level " .. need .. " (you are " .. level .. ")"
+		end
+
+		if mode == "Story progression" or mode == "Story stage" then
+			local stage, difficulty, why = chooseStory()
+			if not stage then
+				return false, why
+			end
+			statusLabel:SetText("Joining " .. stage.name .. " (" .. stage.id .. ") on " .. tostring(difficulty))
+			return joinStory(stage, difficulty :: string)
+		elseif mode == "Raid" then
+			local raidId = raidByLabel[join.options.raid.Value or ""]
+			if not raidId then
+				return false, "pick a raid"
+			end
+			if not world.raidOpen() then
+				return false, "raids are closed right now"
+			end
+			local difficulty = join.options.raidDifficulty.Value or "Normal"
+			statusLabel:SetText("Joining raid " .. raidId .. " on " .. difficulty)
+			return roomJoin("TeleportRoomRaid", "Raid", function()
+				world.selectRaid(raidId, difficulty)
+			end, statusIs(2), "raid " .. raidId .. " on " .. difficulty)
+		elseif mode == "Elemental Caverns" then
+			local element = join.options.element.Value
+			if type(element) ~= "string" then
+				return false, "pick an element"
+			end
+			local difficulty = join.options.cavernDifficulty.Value or "Normal"
+			statusLabel:SetText("Joining the " .. element .. " cavern on " .. difficulty)
+			return roomJoin("TeleportRoomEleCaverns", "EleCaverns", function()
+				world.selectCavern(element, difficulty)
+			end, statusIs(2), element .. " cavern on " .. difficulty)
+		elseif mode == "Challenge Rift" then
+			local state = world.riftState()
+			local reached = tonumber(state and state.ReachedFloor) or 1
+			local wanted = math.floor(join.options.riftFloor.Value)
+			local floor = if wanted > 0 then math.min(wanted, reached) else reached
+			statusLabel:SetText("Entering rift floor " .. floor)
+			world.enterRift(floor)
+			if waitForTeleport() then
+				return true, nil
+			end
+			return false, "the rift did not start"
+		elseif mode == "Daily Challenge" or mode == "Weekly Challenge" then
+			local which = if mode == "Daily Challenge" then "Daily" else "Weekly"
+			statusLabel:SetText("Starting the " .. string.lower(which) .. " challenge")
+			world.challengeParty("Create", which)
+			await.seconds(1.5, { abort = off })
+			world.challengeParty("Start")
+			if waitForTeleport() then
+				return true, nil
+			end
+			world.challengeParty("Leave")
+			return false, "the challenge did not start (cleared today?)"
+		elseif mode == "Chaos Boss" then
+			statusLabel:SetText("Starting the chaos boss")
+			world.startChaosBoss()
+			if waitForTeleport() then
+				return true, nil
+			end
+			return false, "the chaos boss did not start"
+		elseif mode == "Infinity Leaderboard" then
+			statusLabel:SetText("Starting the infinity leaderboard (solo)")
+			world.startInfinityBoard()
+			if waitForTeleport() then
+				return true, nil
+			end
+			return false, "the leaderboard run did not start"
+		end
+		return false, "unknown mode " .. tostring(mode)
 	end
 
 	local function run()
@@ -10188,13 +11490,11 @@ function joiner.build(boxes: { join: any, status: any }, deps: Deps): { destroy:
 				end
 			end
 			while not off() do
-				local stage, difficulty, why = choose()
-				if not stage then
-					statusLabel:SetText(tostring(why))
-					await.seconds(RETRY * 2, { abort = off })
+				if deps.busy and deps.busy() then
+					statusLabel:SetText("Waiting for auto summon to finish")
+					await.seconds(2, { abort = off })
 				else
-					statusLabel:SetText("Joining " .. stage.name .. " (" .. stage.id .. ") on " .. tostring(difficulty))
-					local ok, problem = attempt(stage, difficulty :: string)
+					local ok, problem = attempt(join.options.mode.Value or "Story progression")
 					if not ok then
 						statusLabel:SetText("Retrying: " .. tostring(problem))
 						await.seconds(RETRY, { abort = off })
@@ -10224,82 +11524,6 @@ end
 return joiner
 end
 
-__bundleModules["games/animecrossover/rules"] = function()
---!strict
--- the joiner's and the run's decisions as plain functions, so they test offline. the game calls live in world.luau
-
-local rules = {}
-
-type StageView = { id: string, infinite: boolean }
-
--- index of a difficulty in the game's order, 0 for none / unknown
-function rules.difficultyIndex(order: { string }, name: string?): number
-	if not name then
-		return 0
-	end
-	return table.find(order, name) or 0
-end
-
--- story progression: the first stage (in play order) not yet cleared on a difficulty, walking difficulties
--- from Normal up to `upTo`. cleared[stageId] is the highest difficulty cleared there. infinite stages are
--- never picked. nil when everything up to `upTo` is cleared
-function rules.nextStory(
-	stages: { StageView },
-	cleared: { [string]: string },
-	order: { string },
-	upTo: string
-): (StageView?, string?)
-	local limit = rules.difficultyIndex(order, upTo)
-	for index = 1, limit do
-		local difficulty = order[index]
-		for _, stage in stages do
-			if not stage.infinite and rules.difficultyIndex(order, cleared[stage.id]) < index then
-				return stage, difficulty
-			end
-		end
-	end
-	return nil, nil
-end
-
--- the game unlocks one difficulty past the highest cleared (StageInfo.is_difficulty_unlocked)
-function rules.difficultyUnlocked(order: { string }, cleared: string?, wanted: string): boolean
-	local index = rules.difficultyIndex(order, wanted)
-	return index > 0 and index <= rules.difficultyIndex(order, cleared) + 1
-end
-
--- what to send when a run ends, in order: the first the game accepts wins. "next" only after a win with a
--- next level (the game hides the button otherwise)
-type EndPrefs = { action: string, won: boolean, hasNext: boolean }
-
-function rules.endChoice(prefs: EndPrefs): string?
-	if prefs.action == "Next stage" then
-		if prefs.won and prefs.hasNext then
-			return "nextLevel"
-		end
-		return "replay"
-	elseif prefs.action == "Replay" then
-		return "replay"
-	elseif prefs.action == "Lobby" then
-		return "backToLobby"
-	elseif prefs.action == "Next stage, lobby when none" then
-		if prefs.won and prefs.hasNext then
-			return "nextLevel"
-		end
-		return "backToLobby"
-	end
-	return nil
-end
-
-rules.END_ACTIONS = { "Next stage", "Next stage, lobby when none", "Replay", "Lobby" }
-
--- skip votes stop at the wave limit; 0 = no limit
-function rules.shouldSkip(wave: number, skipUntil: number): boolean
-	return skipUntil <= 0 or wave < skipUntil
-end
-
-return rules
-end
-
 __bundleModules["games/animecrossover/run/automation"] = function()
 --!strict
 -- the Run tab: start the match, skip waves, and what to do when a run ends. StartNextWave:FireServer() both
@@ -10321,6 +11545,8 @@ type Deps = {
 	notify: (title: string, text: string) -> (),
 	ready: (fn: () -> ()) -> (),
 	match: match.Match?,
+	-- true when the run should end in the lobby whatever the end action says (a wanted unit on the banner)
+	wantsLobby: (() -> boolean)?,
 }
 
 local START_JOB = "animecrossover/run/start"
@@ -10370,24 +11596,32 @@ function automation.build(boxes: { start: any, waves: any, finish: any }, deps: 
 	local ticking: thread? = nil
 
 	local function runEnd(result: match.Result)
-		if not finish.toggles.enabled.Value then
+		local forLobby = deps.wantsLobby ~= nil and deps.wantsLobby()
+		if not finish.toggles.enabled.Value and not forLobby then
 			return
 		end
-		local choice = rules.endChoice({
-			action = finish.options.action.Value or "Next stage",
-			won = result.won,
-			hasNext = result.hasNext,
-		})
+		local choice = if forLobby
+			then "backToLobby"
+			else rules.endChoice({
+				action = finish.options.action.Value or "Next stage",
+				won = result.won,
+				hasNext = result.hasNext,
+			})
 		if not choice then
 			return
 		end
 		deps.jobs:run(END_JOB, function()
 			local matchNow = currentMatch :: match.Match
 			local runId = matchNow:runId()
-			finishLabel:SetText((if result.won then "Won" else "Lost") .. ", sending " .. choice)
+			finishLabel:SetText(
+				(if result.won then "Won" else "Lost")
+					.. ", sending "
+					.. choice
+					.. (if forLobby then " (a wanted unit is on the banner)" else "")
+			)
 			await.seconds(finish.options.endDelay.Value)
 			-- sent again until the run resets or the teleport takes us
-			while finish.toggles.enabled.Value and matchNow:runId() == runId do
+			while (finish.toggles.enabled.Value or forLobby) and matchNow:runId() == runId do
 				world.endVote(choice)
 				await.seconds(END_RETRY)
 			end
