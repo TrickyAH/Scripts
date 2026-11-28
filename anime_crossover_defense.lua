@@ -7460,8 +7460,12 @@ function world.upgradeCost(model: Instance, path: number): number?
 		return nil
 	end
 	local level = world.upgradeLevel(model, path)
-	local total = tonumber(unit["Path" .. path .. "TotalUpgrades"])
-	if total and level > total then
+	---@note: Path<n>TotalUpgrades is NOT a path's length: Boulmi and Rengogo have 5 path 2 upgrades with it at 2
+	---(checked live 2026-11-28), and reading it as the cap skipped every upgrade past 2. a path ends where its table
+	---has no Upgrade<level>, or when the game locked it (UpgradeValues.LockedPath = that path)
+	local values = model:FindFirstChild("Values")
+	local upgrades = values and values:FindFirstChild("UpgradeValues")
+	if tonumber(valueOf(upgrades, "LockedPath")) == path then
 		return nil
 	end
 	local upgrade = pathData["Upgrade" .. level]
