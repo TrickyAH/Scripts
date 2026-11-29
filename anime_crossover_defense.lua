@@ -50,6 +50,17 @@ local hub = sottoro.init({
 		status = "beta",
 		changelog = {
 			{
+				version = "0.3.0",
+				changes = {
+					"macros record by wrapping the game's own unit calls: queued placements, the game's auto upgrade and auto ultimate switches",
+					"playback places without waiting for coins, never waits behind a saving upgrade, no longer skips upgrades past upgrade 2",
+					"autoplay: one point, spread and distance with a live preview, one Units card for every slot",
+					"stage macros picked by mode then stage, a debug log to copy from the Player tab",
+					"webhook results send again and list the drops",
+					"macros record evolved units (evo Nami and every other ue id) and their upgrades",
+				},
+			},
+			{
 				version = "0.2.0",
 				changes = {
 					"auto join raids, elemental caverns, the challenge rift, daily and weekly challenges, chaos boss and the infinity leaderboard (untested)",
@@ -161,7 +172,7 @@ summons = summonModule.build({
 ui:sessionPanel("Player", "left")
 
 -- the log testers paste back (debug.luau): playback, recordings, auto join and summon, run results and errors
-debugLog.start(folder, "0.2.0")
+debugLog.start(folder, "0.3.0")
 if currentMatch then
 	currentMatch:onEnd(function(result)
 		debugLog.log("run", if result.won then "the run was won" else "the run was lost")
@@ -1373,7 +1384,12 @@ function world.rewardLines(rewards: any): { string }
 			elseif kind == "exp" then
 				line = tostring(amount or "?") .. " XP"
 			elseif string.find(kind, "[Aa]rtifact") then
-				line = prefix .. "Artifact " .. tostring(entry.id or entry.desc or "") .. " (" .. tostring(entry.rarity or "?") .. ")"
+				line = prefix
+					.. "Artifact "
+					.. tostring(entry.id or entry.desc or "")
+					.. " ("
+					.. tostring(entry.rarity or "?")
+					.. ")"
 			elseif kind == "trait" then
 				line = prefix .. "Trait " .. tostring(entry.TraitID)
 			elseif kind == "title" then
@@ -2365,7 +2381,7 @@ end
 -- names for anything that looks like a game id: units are u + 6 digits (+ shiny id), items i + digits
 local function nameOf(value: any): string
 	local text = tostring(value)
-	local unitId = string.match(text, "^(u%d%d%d%d%d%d)")
+	local unitId = string.match(text, "^(u%d%d%d%d%d%d)") or string.match(text, "^(ue%d%d%d%d%d)")
 	if unitId then
 		return world.unitName(unitId)
 	end
@@ -3027,9 +3043,7 @@ function summon.build(boxes: { run: any, wanted: any, banner: any }, deps: Deps)
 	local function refreshBanner()
 		local banner = currentBanner()
 		if not banner then
-			bannerLabel:SetText(
-				if world.isLobby() then "No banner found" else "The banner is only shown in the lobby"
-			)
+			bannerLabel:SetText(if world.isLobby() then "No banner found" else "The banner is only shown in the lobby")
 			return
 		end
 		markSeen()
@@ -3786,7 +3800,9 @@ function panel.build(deps: Deps): Panel
 								"#%d %s%s tag %s wave %d +%.1fs%s",
 								at,
 								step.kind,
-								if step.kind == "place" and step.unit then " " .. tostring(macro.units[step.unit]) else "",
+								if step.kind == "place" and step.unit
+									then " " .. tostring(macro.units[step.unit])
+									else "",
 								tostring(step.tag),
 								step.wave,
 								step.waveAt or 0,
@@ -3912,7 +3928,10 @@ function panel.build(deps: Deps): Panel
 			return nil
 		end)
 		local header = name .. " (" .. tostring(why) .. ")" .. (if adopted > 0 then ", took over " .. adopted else "")
-		debugLog.log("play", "start " .. header .. ", " .. #macro.steps .. " steps, by " .. tostring(main.options.trigger.Value))
+		debugLog.log(
+			"play",
+			"start " .. header .. ", " .. #macro.steps .. " steps, by " .. tostring(main.options.trigger.Value)
+		)
 		local function runOver(): boolean
 			return matchNow:result() ~= nil or matchNow:runId() ~= runId
 		end
@@ -4478,7 +4497,14 @@ function Recorder.tagOf(self: Impl, model: any): number?
 	return self._tags[model]
 end
 
-function Recorder.place(self: Impl, unitId: string, model: any, pos: { number }, cost: number?, queued: boolean?): number
+function Recorder.place(
+	self: Impl,
+	unitId: string,
+	model: any,
+	pos: { number },
+	cost: number?,
+	queued: boolean?
+): number
 	local tag = format.nextTag(self.macro)
 	self._tags[model] = tag
 	push(self, {
@@ -4633,7 +4659,8 @@ local KINDS: { [string]: boolean } = {
 }
 
 -- kinds that act on a placed unit
-local TAGGED: { [string]: boolean } = { upgrade = true, sell = true, target = true, autoupgrade = true, ability = true, autoability = true }
+local TAGGED: { [string]: boolean } =
+	{ upgrade = true, sell = true, target = true, autoupgrade = true, ability = true, autoability = true }
 
 local MAX_STEPS = 5000
 
@@ -5319,7 +5346,13 @@ local function placeAhead(self: Impl): boolean
 	for index = self.index + 1, math.min(#steps, self.index + LOOKAHEAD) do
 		local step = steps[index]
 		local tag = step.tag
-		if step.kind == "place" and tag and not self._early[index] and self._bound[tag] == nil and not self._dead[tag] then
+		if
+			step.kind == "place"
+			and tag
+			and not self._early[index]
+			and self._bound[tag] == nil
+			and not self._dead[tag]
+		then
 			if triggerReady(self, step) == nil then
 				local uuid = world.resolve(unitIdOf(self, step))
 				if uuid and not world.placeBlocked(uuid) then
@@ -5421,7 +5454,11 @@ function Player.step(self: Impl): Event
 			for p = 1, 2 do
 				local level = world.upgradeLevel(model, p)
 				if level and level < wanted[p] then
-					return wait(self, "auto upgrade still working (path " .. p .. " " .. level .. " / " .. wanted[p] .. ")", true)
+					return wait(
+						self,
+						"auto upgrade still working (path " .. p .. " " .. level .. " / " .. wanted[p] .. ")",
+						true
+					)
 				end
 			end
 		end
@@ -5711,7 +5748,10 @@ local function watchRecord(rec: recorder.Recorder): Watch
 			return
 		end
 		-- its unit id and spot replicate a moment after the model: the scan comes back for it until they have
-		if type(world.unitValue(model, "UnitID")) ~= "string" or typeof(world.unitValue(model, "HMRPOrigin")) ~= "Vector3" then
+		if
+			type(world.unitValue(model, "UnitID")) ~= "string"
+			or typeof(world.unitValue(model, "HMRPOrigin")) ~= "Vector3"
+		then
 			return
 		end
 		known[model] = true
@@ -5771,7 +5811,6 @@ local function watchRecord(rec: recorder.Recorder): Watch
 	}
 end
 
-
 -- reads what the game's placement code holds while a unit is being placed: the ghost model it moves with the mouse
 -- (its root is the position PlaceUnit is sent), the slot number and the unit id. found by shape, not by index, so
 -- a game update that reorders the upvalues does not break it
@@ -5784,6 +5823,8 @@ local function placingState(fn: any): (Vector3?, string?, string?)
 	if not ok or type(upvalues) ~= "table" then
 		return nil, nil, nil
 	end
+	-- a unit id is any key of UnitInfo: base units are u + 6 digits (u011004), evolved ones ue + 5 (ue11004)
+	local info = world.unitInfo()
 	local pos: Vector3?, slot: string?, unitId: string? = nil, nil, nil
 	for _, value in upvalues do
 		if typeof(value) == "Instance" and value:IsA("Model") then
@@ -5793,7 +5834,10 @@ local function placingState(fn: any): (Vector3?, string?, string?)
 			end
 		elseif type(value) == "number" and slot == nil then
 			slot = tostring(value)
-		elseif type(value) == "string" and string.match(value, "^u%d%d%d%d%d%d$") then
+		elseif
+			type(value) == "string"
+			and (if type(info) == "table" then type(info[value]) == "table" else string.match(value, "^ue?%d+$") ~= nil)
+		then
 			unitId = value
 		end
 	end
@@ -5884,7 +5928,13 @@ function live.record(rec: recorder.Recorder): Watch
 							local placed = found :: Instance
 							local at = pos :: Vector3
 							local slotInfo = world.slotFor(unitId :: string)
-							rec:place(unitId :: string, placed, { at.X, at.Y, at.Z }, slotInfo and world.placeCost(slotInfo), world.isQueued(placed))
+							rec:place(
+								unitId :: string,
+								placed,
+								{ at.X, at.Y, at.Z },
+								slotInfo and world.placeCost(slotInfo),
+								world.isQueued(placed)
+							)
 							watchCounters(placed)
 						end
 					end)
