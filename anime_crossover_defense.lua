@@ -58,6 +58,9 @@ local hub = sottoro.init({
 					"stage macros picked by mode then stage, a debug log to copy from the Player tab",
 					"webhook results send again and list the drops",
 					"macros record evolved units (evo Nami and every other ue id) and their upgrades",
+					"playback uses every slot a unit is equipped in, so a unit in two slots no longer stops at the first cap",
+					"a double press while placing no longer records the same unit twice (playback placed one too many)",
+					"macros already holding a unit twice play it once, so later units (All Might) are not held up",
 				},
 			},
 			{
@@ -861,13 +864,19 @@ function world.slots(): { Slot }
 	return out
 end
 
+-- the same unit can be equipped in two slots (two copies), each with its own cap: the first one with room left,
+-- else the first one, so a fifth Nami goes into the second slot instead of waiting on the first slot's cap
 function world.slotFor(unitId: string): Slot?
+	local first: Slot? = nil
 	for _, slot in world.slots() do
 		if slot.unitId == unitId then
-			return slot
+			if slot.placements > 0 then
+				return slot
+			end
+			first = first or slot
 		end
 	end
-	return nil
+	return first
 end
 
 -- UnitInfo[id].PlaceCost, scaled by the slot's modifier and GameRules.Costs (750 start coins, 120 for Ichytoe
@@ -4505,6 +4514,11 @@ function Recorder.place(
 	cost: number?,
 	queued: boolean?
 ): number
+	-- a unit is placed once: seeing it again (a double press) keeps its first tag instead of adding a ghost place
+	local known = self._tags[model]
+	if known then
+		return known
+	end
 	local tag = format.nextTag(self.macro)
 	self._tags[model] = tag
 	push(self, {
@@ -5053,6 +5067,15 @@ local DEFAULT_TIMEOUT = 90
 local PLACE_TRIES = 6
 local PLACE_RETRY_GAP = 3
 
+-- two place steps of one unit this close in time and space are one placement recorded twice
+local DOUBLE_PLACE_SECONDS = 0.5
+local DOUBLE_PLACE_STUDS = 1
+
+local function distance(a: { number }, b: { number }): number
+	local dx, dy, dz = a[1] - b[1], a[2] - b[2], a[3] - b[3]
+	return math.sqrt(dx * dx + dy * dy + dz * dz)
+end
+
 type Fields = {
 	macro: format.Macro,
 	index: number,
@@ -5071,6 +5094,8 @@ type Fields = {
 	_placeTriedAt: { [number]: number },
 	-- tag -> index of the place step that made it, for replaceDead
 	_placeOf: { [number]: number },
+	-- tag -> earlier tag it is the same unit as: one placement recorded twice by a double press
+	_sameAs: { [number]: number },
 	_waitingSince: number?,
 	_waitingIndex: number?,
 	_stopped: string?,
@@ -5093,14 +5118,34 @@ function player.new(macro: format.Macro, world: World, options: Options?): Playe
 		_bound = {},
 		_dead = {},
 		_placeOf = {},
+		_sameAs = {},
 		_placeTries = {},
 		_early = {},
 		_placeTriedAt = {},
 		_stopped = nil,
 	}
+	local earlier: { format.Step } = {}
 	for index, step in macro.steps do
 		if step.kind == "place" and step.tag then
 			self._placeOf[step.tag] = index
+			-- macros recorded before the recorder fix can hold one unit twice: the same unit, within a stud and
+			-- half a second of a place before it (New Chef 2: tags 5 and 6, 0.01 s and 0.2 studs apart). playing
+			-- both placed one unit too many and stalled at the unit's cap
+			for _, other in earlier do
+				if
+					other.unit == step.unit
+					and type(other.at) == "number"
+					and type(step.at) == "number"
+					and math.abs(step.at - other.at) <= DOUBLE_PLACE_SECONDS
+					and other.pos
+					and step.pos
+					and distance(other.pos, step.pos) <= DOUBLE_PLACE_STUDS
+				then
+					self._sameAs[step.tag] = self._sameAs[other.tag :: number] or other.tag :: number
+					break
+				end
+			end
+			table.insert(earlier, step)
 		end
 	end
 	return (setmetatable(self, Player) :: any) :: Player
@@ -5235,7 +5280,7 @@ function Player.adopt(self: Impl, find: (unitId: string, pos: { number }) -> any
 	local count = 0
 	for _, step in self.macro.steps do
 		local tag = step.tag
-		if step.kind == "place" and tag and self._bound[tag] == nil and step.pos then
+		if step.kind == "place" and tag and not self._sameAs[tag] and self._bound[tag] == nil and step.pos then
 			local model = find(unitIdOf(self, step), step.pos)
 			if model then
 				self._bound[tag] = model
@@ -5254,6 +5299,10 @@ local function doPlace(self: Impl, step: format.Step): Event
 	local standing = self._bound[tag]
 	if standing and world.alive(standing) then
 		return advance(self, "did")
+	end
+	local first = self._sameAs[tag]
+	if first then
+		return advance(self, "skipped", "same unit as tag " .. first .. " (recorded twice)")
 	end
 	local uuid = world.resolve(unitId)
 	if not uuid then
@@ -5300,7 +5349,7 @@ end
 -- the model a tagged step acts on. a unit that is gone is placed again when replaceDead is on, by
 -- running its place step out of order once; otherwise the step is skipped
 local function boundModel(self: Impl, step: format.Step): (any, Event?)
-	local tag = step.tag :: number
+	local tag = self._sameAs[step.tag :: number] or step.tag :: number
 	if self._dead[tag] then
 		return nil, advance(self, "skipped", "tag " .. tag .. " was never placed")
 	end
@@ -5350,6 +5399,7 @@ local function placeAhead(self: Impl): boolean
 			step.kind == "place"
 			and tag
 			and not self._early[index]
+			and not self._sameAs[tag]
 			and self._bound[tag] == nil
 			and not self._dead[tag]
 		then
@@ -5498,8 +5548,9 @@ function Player.step(self: Impl): Event
 		return wait(self, "upgrade refused: " .. tostring(why), true)
 	elseif kind == "sell" then
 		world.sell(model)
-		self._bound[step.tag :: number] = nil
-		self._dead[step.tag :: number] = true
+		local tag = self._sameAs[step.tag :: number] or step.tag :: number
+		self._bound[tag] = nil
+		self._dead[tag] = true
 		return advance(self, "did")
 	elseif kind == "target" then
 		world.target(model, step.value)
@@ -5860,6 +5911,9 @@ function live.record(rec: recorder.Recorder): Watch
 	-- models whose upgrade a hand call is making right now, so the counter watch does not count it twice
 	local manual: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 	local watched: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
+	-- models a placement was already recorded for: two quick presses both see the same new unit appear, and it
+	-- must be recorded once (a double press gave one Nami two tags, so playback placed one too many)
+	local claimed: { [Instance]: boolean } = setmetatable({}, { __mode = "k" }) :: any
 
 	local function swap(owner: any, key: string, make: (original: any) -> any)
 		if type(owner) == "table" and type(rawget(owner, key)) == "function" then
@@ -5914,9 +5968,14 @@ function live.record(rec: recorder.Recorder): Watch
 						local found: Instance? = nil
 						sottoro.await.when(function()
 							for _, model in world.myUnitsAndQueued() do
-								if not before[model] and world.unitValue(model, "UnitID") == unitId then
+								if
+									not before[model]
+									and not claimed[model]
+									and world.unitValue(model, "UnitID") == unitId
+								then
 									local origin = world.unitValue(model, "HMRPOrigin")
 									if typeof(origin) ~= "Vector3" or (origin - (pos :: Vector3)).Magnitude < 2 then
+										claimed[model] = true
 										found = model
 										return true
 									end
