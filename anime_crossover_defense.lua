@@ -49,6 +49,12 @@ __bundleModules["games/animecrossover/animecrossover"] = function()
 			status = "beta",
 			changelog = {
 				{
+					version = "0.4.2",
+					changes = {
+						"recorded skips press at the same second on the skip timer as in the recording, not as soon as it opens",
+					},
+				},
+				{
 					version = "0.4.1",
 					changes = {
 						"macros record wave skips voted by hand and play them back in the same wave",
@@ -823,10 +829,15 @@ __bundleModules["games/animecrossover/world"] = function()
 		return tonumber(valueOf(world.localPlayer():FindFirstChild("leaderstats"), "Coins")) or 0
 	end
 
-	-- GameRules.StartNextWave.Countdown is above 0 while a vote to start the next wave is open
-	function world.voteOpen(): boolean
+	-- seconds left on the skip vote's timer (GameRules.StartNextWave.Countdown), 0 while no vote is open
+	function world.voteCountdown(): number
 		local rules = gameRules()
-		return (tonumber(valueOf(rules and rules:FindFirstChild("StartNextWave"), "Countdown")) or 0) > 0
+		return tonumber(valueOf(rules and rules:FindFirstChild("StartNextWave"), "Countdown")) or 0
+	end
+
+	-- a vote to start the next wave is open while its timer runs
+	function world.voteOpen(): boolean
+		return world.voteCountdown() > 0
 	end
 
 	-- MatchLifecycleEvent's MatchId attribute rises on every in place reset (replay, next stage)
@@ -1416,7 +1427,8 @@ __bundleModules["games/animecrossover/world"] = function()
 	--   stat       Units.u021002.DebrisObjects.LevelUp:FireServer(model, stat) from Solo Gamer's status window
 	--              (u021002 VFXModule increaseStats:1423); stat "Attack", "Range" or "CDMG", one point a press
 	type HandPresses = {
-		skip: (() -> ())?,
+		-- countdown: seconds left on the skip vote's timer when it was pressed
+		skip: ((countdown: number) -> ())?,
 		wish: ((model: Instance, choice: number) -> ())?,
 		stat: ((model: Instance, stat: string) -> ())?,
 	}
@@ -1476,7 +1488,7 @@ __bundleModules["games/animecrossover/world"] = function()
 				if skipEvent and rawequal(self, skipEvent) then
 					task.spawn(function()
 						if world.wave() >= 1 and not gameAutoSkipOn() then
-							tellListeners("skip")
+							tellListeners("skip", world.voteCountdown())
 						end
 					end)
 				elseif wishEvent and rawequal(self, wishEvent) then
@@ -4498,6 +4510,8 @@ __bundleModules["games/animecrossover/macro/panel"] = function()
 				text ..= " " .. step.ability .. (if type(step.value) == "string" then " (" .. step.value .. ")" else "")
 			elseif step.kind == "wish" then
 				text ..= " " .. (WISH_NAMES[step.value] or tostring(step.value))
+			elseif step.kind == "skip" and type(step.value) == "number" then
+				text ..= " at " .. step.value .. "s left"
 			elseif step.kind == "stat" then
 				text ..= " " .. (if step.value == "CDMG" then "crit damage" else string.lower(tostring(step.value)))
 			elseif step.value ~= nil then
@@ -4727,7 +4741,8 @@ __bundleModules["games/animecrossover/macro/recorder"] = function()
 		autoUpgrade: (self: Recorder, model: any, path: number) -> (),
 		sell: (self: Recorder, model: any) -> (),
 		target: (self: Recorder, model: any, mode: string) -> (),
-		skip: (self: Recorder) -> (),
+		-- countdown: seconds left on the skip vote's timer when it was pressed, so playback presses at the same second
+		skip: (self: Recorder, countdown: number?) -> (),
 		-- a Dragon Radar wish: 1 coins, 2 damage buff, 3 enemies walk back
 		wish: (self: Recorder, model: any, choice: number) -> (),
 		-- one Solo Gamer level point: "Attack", "Range" or "CDMG"
@@ -4852,7 +4867,7 @@ __bundleModules["games/animecrossover/macro/recorder"] = function()
 		end
 	end
 
-	function Recorder.skip(self: Impl)
+	function Recorder.skip(self: Impl, countdown: number?)
 		if self._options.skips == false then
 			return
 		end
@@ -4867,7 +4882,7 @@ __bundleModules["games/animecrossover/macro/recorder"] = function()
 				return
 			end
 		end
-		push(self, { kind = "skip" })
+		push(self, { kind = "skip", value = if countdown and countdown > 0 then countdown else nil })
 	end
 
 	function Recorder.wish(self: Impl, model: any, choice: number)
@@ -4935,7 +4950,8 @@ __bundleModules["games/animecrossover/macro/format"] = function()
 		-- autoupgrade: the path the game's auto upgrade was set to, 0 when it was turned off.
 		-- wish: the Dragon Radar wish picked, 1 coins, 2 damage buff, 3 enemies walk back.
 		-- stat: the Solo Gamer stat a level point went to, "Attack", "Range" or "CDMG".
-		-- ability: the menu option picked for a menu ultimate (Elf Mage Spellbook), nil for the rest
+		-- ability: the menu option picked for a menu ultimate (Elf Mage Spellbook), nil for the rest.
+		-- skip: seconds left on the skip vote's timer when it was pressed (nil in older recordings: press at once)
 		value: any,
 		-- upgrade: done by the game's auto upgrade while it was on; playback leaves it to the game again
 		auto: boolean?,
@@ -5331,6 +5347,8 @@ __bundleModules["games/animecrossover/macro/player"] = function()
 		skip: () -> boolean,
 		-- true while a vote to start the next wave is open
 		voteOpen: (() -> boolean)?,
+		-- seconds left on the skip vote's timer
+		voteCountdown: (() -> number)?,
 		-- makes a Dragon Radar wish; false while the unit has no wish to make yet
 		wish: ((model: any, choice: number) -> boolean)?,
 		-- spends one Solo Gamer level point; false while the unit has none
@@ -5817,6 +5835,14 @@ __bundleModules["games/animecrossover/macro/player"] = function()
 			if world.voteOpen and not world.voteOpen() then
 				return wait(self, "skip vote not open yet", false)
 			end
+			-- press at the second the recording pressed (20 s left on the timer, say), not the moment the vote opens
+			local at = tonumber(step.value)
+			if at and world.voteCountdown then
+				local left = world.voteCountdown()
+				if left > at then
+					return wait(self, string.format("skip at %ds left, timer at %ds", at, left), false)
+				end
+			end
 			world.skip()
 			-- a skip vote that lost changes nothing the macro depends on
 			return advance(self, "did")
@@ -6033,6 +6059,9 @@ __bundleModules["games/animecrossover/macro/live"] = function()
 			end,
 			voteOpen = function(): boolean
 				return world.voteOpen()
+			end,
+			voteCountdown = function(): number
+				return world.voteCountdown()
 			end,
 			wish = function(model: any, choice: number): boolean
 				return typeof(model) == "Instance" and world.makeWish(model, choice)
@@ -6519,8 +6548,8 @@ __bundleModules["games/animecrossover/macro/live"] = function()
 
 		-- wave skips voted by hand, Dragon Radar wishes and Solo Gamer stat points
 		local stopSkips = world.onHandPresses({
-			skip = function()
-				rec:skip()
+			skip = function(countdown: number)
+				rec:skip(countdown)
 			end,
 			wish = function(model: Instance, choice: number)
 				rec:wish(model, choice)
